@@ -26,10 +26,6 @@ WORKDIR /app
 COPY --from=builder --chown=takos:takos /build/package.json ./
 COPY --from=builder --chown=takos:takos /build/dist ./dist
 COPY --from=builder --chown=takos:takos /build/scripts/dev-server.ts ./scripts/dev-server.ts
-COPY --from=builder --chown=takos:takos /build/src/db/fake.ts ./src/db/fake.ts
-COPY --from=builder --chown=takos:takos /build/src/db/client.ts ./src/db/client.ts
-COPY --from=builder --chown=takos:takos /build/src/git/types.ts ./src/git/types.ts
-COPY --from=builder --chown=takos:takos /build/src/worker.ts ./src/worker.ts
 COPY --from=builder --chown=takos:takos /build/src ./src
 COPY --from=builder --chown=takos:takos /build/public ./public
 COPY --from=builder --chown=takos:takos /build/migrations ./migrations

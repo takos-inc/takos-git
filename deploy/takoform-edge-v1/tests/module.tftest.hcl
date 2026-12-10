@@ -183,6 +183,17 @@ run "rejects_actions_without_runner_image" {
   expect_failures = [edge_worker_version.worker]
 }
 
+run "rejects_unpinned_actions_runner_image" {
+  command = plan
+
+  variables {
+    enable_actions       = true
+    actions_runner_image = "ghcr.io/takos-inc/takos-git-runner:latest"
+  }
+
+  expect_failures = [var.actions_runner_image]
+}
+
 run "rejects_oidc_without_capsule_or_workspace" {
   command = plan
 

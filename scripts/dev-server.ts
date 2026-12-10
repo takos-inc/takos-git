@@ -12,7 +12,15 @@
 
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { FakeD1 } from "../src/db/fake.ts";
@@ -230,26 +238,77 @@ const STATIC_CONTENT_TYPES: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
-function createDirAssetFetcher(distDir: string): AssetFetcher | undefined {
+function isRegularFileWithinRoot(candidate: string, realRoot: string): string | null {
+  try {
+    const resolved = realpathSync(candidate);
+    if (resolved !== realRoot && !resolved.startsWith(`${realRoot}/`)) {
+      return null;
+    }
+    if (!statSync(resolved).isFile()) return null;
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
+export function createDirAssetFetcher(distDir: string): AssetFetcher | undefined {
   const root = resolve(distDir);
-  if (!existsSync(join(root, "index.html"))) return undefined;
+  if (!existsSync(root)) return undefined;
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    return undefined;
+  }
+  const indexPath = isRegularFileWithinRoot(join(realRoot, "index.html"), realRoot);
+  if (!indexPath) return undefined;
+
   return {
     async fetch(request: Request): Promise<Response> {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return new Response(JSON.stringify({ error: "method_not_allowed" }), {
+          status: 405,
+          headers: {
+            allow: "GET, HEAD",
+            "content-type": "application/json; charset=utf-8",
+            "x-content-type-options": "nosniff",
+          },
+        });
+      }
       const url = new URL(request.url);
-      const rawPath = decodeURIComponent(url.pathname).replace(/^\/+/, "");
-      const candidate = resolve(root, rawPath || "index.html");
-      const withinRoot = candidate === root || candidate.startsWith(`${root}/`);
+      let decodedPath: string;
+      try {
+        decodedPath = decodeURIComponent(url.pathname);
+      } catch (error) {
+        if (error instanceof URIError) {
+          return new Response(JSON.stringify({ error: "bad_request" }), {
+            status: 400,
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+              "x-content-type-options": "nosniff",
+            },
+          });
+        }
+        throw error;
+      }
+      const rawPath = decodedPath.replace(/^\/+/, "");
+      const candidate = resolve(realRoot, rawPath || "index.html");
+      const withinLexicalRoot =
+        candidate === realRoot || candidate.startsWith(`${realRoot}/`);
       const target =
-        withinRoot && existsSync(candidate) && Bun.file(candidate).size > 0
-          ? candidate
-          : join(root, "index.html");
+        (withinLexicalRoot
+          ? isRegularFileWithinRoot(candidate, realRoot)
+          : null) ?? indexPath;
       const file = Bun.file(target);
       const contentType =
         STATIC_CONTENT_TYPES[extname(target).toLowerCase()] ??
         "application/octet-stream";
       return new Response(request.method === "HEAD" ? null : file, {
         status: 200,
-        headers: { "content-type": contentType },
+        headers: {
+          "content-type": contentType,
+          "x-content-type-options": "nosniff",
+        },
       });
     },
   };
@@ -266,6 +325,7 @@ export function createLocalEnv(options: {
   const bucket = new FileSystemObjectStore(join(options.dataDir, "objects"));
   const sqlite = new Database(join(options.dataDir, "metadata.sqlite"));
   sqlite.exec("PRAGMA journal_mode = WAL;");
+  sqlite.exec("PRAGMA synchronous = NORMAL;");
   sqlite.exec("PRAGMA foreign_keys = ON;");
   const db = new FakeD1(sqlite);
 

@@ -1,9 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { resetSchemaCacheForTests } from "../src/db/ensure-schema.ts";
 import worker from "../src/worker.ts";
-import { createLocalEnv, FileSystemObjectStore } from "./dev-server.ts";
+import {
+  createDirAssetFetcher,
+  createLocalEnv,
+  FileSystemObjectStore,
+} from "./dev-server.ts";
 
 describe("takos-git local dev server storage", () => {
   test("FileSystemObjectStore enforces ETag CAS, prefix listing, and delete", async () => {
@@ -57,6 +62,7 @@ describe("takos-git local dev server storage", () => {
       baseUrl: "http://127.0.0.1:8787",
       env: {},
     });
+    resetSchemaCacheForTests();
     try {
       const health = await worker.fetch(
         new Request("http://127.0.0.1:8787/healthz"),
@@ -74,8 +80,79 @@ describe("takos-git local dev server storage", () => {
       );
       expect(ping.status).toBe(200);
     } finally {
+      resetSchemaCacheForTests();
       close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("createDirAssetFetcher enforces method, URI decoding, directory fallback, symlink containment, and nosniff", async () => {
+    const outerDir = mkdtempSync(join(tmpdir(), "takos-git-assets-outer-"));
+    const distDir = join(outerDir, "dist");
+    const assetsDir = join(distDir, "assets");
+    const secretFile = join(outerDir, "secret.txt");
+    mkdirSync(assetsDir, { recursive: true });
+    writeFileSync(join(distDir, "index.html"), "<!doctype html><html>index</html>");
+    writeFileSync(join(assetsDir, "app.js"), "console.log('ok');");
+    writeFileSync(secretFile, "TOP-SECRET");
+    symlinkSync(secretFile, join(assetsDir, "escape.txt"));
+
+    try {
+      const fetcher = createDirAssetFetcher(distDir);
+      expect(fetcher).toBeDefined();
+
+      // Valid static asset serves with nosniff.
+      const jsResp = await fetcher!.fetch(
+        new Request("http://127.0.0.1:8787/assets/app.js"),
+      );
+      expect(jsResp.status).toBe(200);
+      expect(jsResp.headers.get("content-type")).toBe(
+        "text/javascript; charset=utf-8",
+      );
+      expect(jsResp.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(await jsResp.text()).toBe("console.log('ok');");
+
+      // HEAD omits body and keeps headers.
+      const headResp = await fetcher!.fetch(
+        new Request("http://127.0.0.1:8787/assets/app.js", { method: "HEAD" }),
+      );
+      expect(headResp.status).toBe(200);
+      expect(headResp.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(await headResp.text()).toBe("");
+
+      // Directory request falls back cleanly to index.html (no EISDIR).
+      const dirResp = await fetcher!.fetch(
+        new Request("http://127.0.0.1:8787/assets/"),
+      );
+      expect(dirResp.status).toBe(200);
+      expect(dirResp.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(await dirResp.text()).toContain("index");
+
+      // Symlink pointing outside distDir must not leak secret content.
+      const symlinkResp = await fetcher!.fetch(
+        new Request("http://127.0.0.1:8787/assets/escape.txt"),
+      );
+      expect(symlinkResp.status).toBe(200);
+      const symlinkBody = await symlinkResp.text();
+      expect(symlinkBody).not.toContain("TOP-SECRET");
+      expect(symlinkBody).toContain("index");
+
+      // Malformed percent encoding returns HTTP 400.
+      const badUriResp = await fetcher!.fetch(
+        new Request("http://127.0.0.1:8787/%ZZ"),
+      );
+      expect(badUriResp.status).toBe(400);
+      expect(badUriResp.headers.get("x-content-type-options")).toBe("nosniff");
+
+      // Non-GET/HEAD returns HTTP 405 with Allow: GET, HEAD.
+      const postResp = await fetcher!.fetch(
+        new Request("http://127.0.0.1:8787/", { method: "POST" }),
+      );
+      expect(postResp.status).toBe(405);
+      expect(postResp.headers.get("allow")).toBe("GET, HEAD");
+      expect(postResp.headers.get("x-content-type-options")).toBe("nosniff");
+    } finally {
+      rmSync(outerDir, { recursive: true, force: true });
     }
   });
 });

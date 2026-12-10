@@ -236,12 +236,14 @@ resource "cloudflare_workers_script" "worker" {
         name        = "BUCKET"
         bucket_name = cloudflare_r2_bucket.objects.name
       },
+    ],
+    local.launch_url != null ? [
       {
         type = "plain_text"
         name = "APP_URL"
-        text = local.launch_url != null ? local.launch_url : ""
+        text = local.launch_url
       },
-    ],
+    ] : [],
     var.enable_metadata ? [
       {
         type = "d1"
@@ -273,7 +275,7 @@ resource "cloudflare_workers_script" "worker" {
         text = local.effective_session
       },
     ] : [],
-    local.has_oidc && local.client_secret != "" ? [
+    local.has_oidc && nonsensitive(local.client_secret != "") ? [
       {
         type = "secret_text"
         name = "OIDC_CLIENT_SECRET"
@@ -301,7 +303,7 @@ resource "cloudflare_workers_script" "worker" {
         text = local.workspace_id
       },
     ] : [],
-    local.provided_mcp_token != "" ? [
+    nonsensitive(local.provided_mcp_token != "") ? [
       {
         type = "secret_text"
         name = "PUBLISHED_MCP_AUTH_TOKEN"

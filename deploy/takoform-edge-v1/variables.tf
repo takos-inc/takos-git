@@ -221,10 +221,15 @@ variable "enable_actions" {
 }
 
 variable "actions_runner_image" {
-  description = "OCI image reference (digest-pinned recommended) built from containers/runner/Dockerfile. Required when enable_actions = true."
+  description = "Digest-pinned OCI image reference built from containers/runner/Dockerfile (e.g. ghcr.io/takos-inc/takos-git-runner:0.5.2@sha256:<digest>). Required when enable_actions = true."
   type        = string
   default     = ""
   nullable    = false
+
+  validation {
+    condition     = trimspace(var.actions_runner_image) == "" || can(regex("^[^[:space:]@]+@sha256:[a-f0-9]{64}$", trimspace(var.actions_runner_image)))
+    error_message = "actions_runner_image must be empty or an immutable OCI image reference pinned by sha256 digest."
+  }
 }
 
 variable "actions_runner_revision" {
