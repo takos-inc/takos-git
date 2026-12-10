@@ -9,7 +9,7 @@
  * from scope `'issue'`; milestones draw from their own scope `'milestone'`.
  */
 
-import type { DbClient } from "../../db/index.ts";
+import { chunkForD1In, type DbClient } from "../../db/index.ts";
 import { submissionHash } from "../../db/submission-hash.ts";
 import {
   toCommentDto,
@@ -89,14 +89,16 @@ async function principalRefsByIds(
   const map = new Map<string, PrincipalRef>();
   const unique = [...new Set(ids.filter((id) => id))];
   if (unique.length === 0) return map;
-  const placeholders = unique.map(() => "?").join(", ");
-  const rows = await db.query<PrincipalRow>(
-    `SELECT id, subject, display_name FROM principals WHERE id IN (${placeholders})`,
-    unique,
-  );
-  for (const row of rows) {
-    const ref = toPrincipalRef(row);
-    if (ref) map.set(row.id, ref);
+  for (const chunk of chunkForD1In(unique)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = await db.query<PrincipalRow>(
+      `SELECT id, subject, display_name FROM principals WHERE id IN (${placeholders})`,
+      chunk,
+    );
+    for (const row of rows) {
+      const ref = toPrincipalRef(row);
+      if (ref) map.set(row.id, ref);
+    }
   }
   return map;
 }
@@ -341,21 +343,23 @@ async function labelsForIssues(
 ): Promise<Map<string, LabelDto[]>> {
   const map = new Map<string, LabelDto[]>();
   if (issueIds.length === 0) return map;
-  const placeholders = issueIds.map(() => "?").join(", ");
-  const rows = await db.query<LabelRow & { issue_id: string }>(
-    `SELECT il.issue_id AS issue_id, ${LABEL_COLUMNS.split(", ")
-      .map((column) => `l.${column}`)
-      .join(", ")}
-       FROM issue_labels il
-       JOIN labels l ON l.id = il.label_id
-      WHERE il.issue_id IN (${placeholders})
-      ORDER BY l.name COLLATE NOCASE ASC`,
-    issueIds,
-  );
-  for (const row of rows) {
-    const list = map.get(row.issue_id) ?? [];
-    list.push(toLabelDto(row));
-    map.set(row.issue_id, list);
+  for (const chunk of chunkForD1In(issueIds)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = await db.query<LabelRow & { issue_id: string }>(
+      `SELECT il.issue_id AS issue_id, ${LABEL_COLUMNS.split(", ")
+        .map((column) => `l.${column}`)
+        .join(", ")}
+         FROM issue_labels il
+         JOIN labels l ON l.id = il.label_id
+        WHERE il.issue_id IN (${placeholders})
+        ORDER BY l.name COLLATE NOCASE ASC`,
+      chunk,
+    );
+    for (const row of rows) {
+      const list = map.get(row.issue_id) ?? [];
+      list.push(toLabelDto(row));
+      map.set(row.issue_id, list);
+    }
   }
   return map;
 }
@@ -366,24 +370,26 @@ async function assigneesForIssues(
 ): Promise<Map<string, PrincipalRef[]>> {
   const map = new Map<string, PrincipalRef[]>();
   if (issueIds.length === 0) return map;
-  const placeholders = issueIds.map(() => "?").join(", ");
-  const rows = await db.query<{
-    issue_id: string;
-    id: string;
-    subject: string;
-    display_name: string | null;
-  }>(
-    `SELECT ia.issue_id AS issue_id, p.id AS id, p.subject AS subject, p.display_name AS display_name
-       FROM issue_assignees ia
-       JOIN principals p ON p.id = ia.principal_id
-      WHERE ia.issue_id IN (${placeholders})
-      ORDER BY p.subject ASC`,
-    issueIds,
-  );
-  for (const row of rows) {
-    const list = map.get(row.issue_id) ?? [];
-    list.push({ id: row.id, subject: row.subject, displayName: row.display_name });
-    map.set(row.issue_id, list);
+  for (const chunk of chunkForD1In(issueIds)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = await db.query<{
+      issue_id: string;
+      id: string;
+      subject: string;
+      display_name: string | null;
+    }>(
+      `SELECT ia.issue_id AS issue_id, p.id AS id, p.subject AS subject, p.display_name AS display_name
+         FROM issue_assignees ia
+         JOIN principals p ON p.id = ia.principal_id
+        WHERE ia.issue_id IN (${placeholders})
+        ORDER BY p.subject ASC`,
+      chunk,
+    );
+    for (const row of rows) {
+      const list = map.get(row.issue_id) ?? [];
+      list.push({ id: row.id, subject: row.subject, displayName: row.display_name });
+      map.set(row.issue_id, list);
+    }
   }
   return map;
 }
@@ -395,17 +401,19 @@ async function milestoneRefs(
   const map = new Map<string, { number: number; title: string; state: "open" | "closed" }>();
   const unique = [...new Set(milestoneIds.filter((id): id is string => !!id))];
   if (unique.length === 0) return map;
-  const placeholders = unique.map(() => "?").join(", ");
-  const rows = await db.query<{ id: string; number: number; title: string; state: string }>(
-    `SELECT id, number, title, state FROM milestones WHERE id IN (${placeholders})`,
-    unique,
-  );
-  for (const row of rows) {
-    map.set(row.id, {
-      number: row.number,
-      title: row.title,
-      state: row.state === "closed" ? "closed" : "open",
-    });
+  for (const chunk of chunkForD1In(unique)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = await db.query<{ id: string; number: number; title: string; state: string }>(
+      `SELECT id, number, title, state FROM milestones WHERE id IN (${placeholders})`,
+      chunk,
+    );
+    for (const row of rows) {
+      map.set(row.id, {
+        number: row.number,
+        title: row.title,
+        state: row.state === "closed" ? "closed" : "open",
+      });
+    }
   }
   return map;
 }

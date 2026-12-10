@@ -15,7 +15,7 @@ import { pathToFileURL } from "node:url";
 
 export const RELEASE_SURFACE = "takos-git-worker-release";
 
-const REPOSITORY = "tako0614/takos-git";
+const REPOSITORY = "takos-inc/takos-git";
 const OWNER_GATE = "bun run check";
 const root = resolve(dirname(new URL(import.meta.url).pathname), "..");
 

@@ -9,7 +9,7 @@ export function Footer(): JSX.Element {
         <span class="flex items-center gap-3">
           <a href="/healthz" class="tg-focus inline-flex min-h-11 min-w-11 items-center justify-center rounded px-1 hover:text-fg sm:min-h-0 sm:min-w-0 sm:px-0">Status</a>
           <a
-            href="https://github.com/tako0614/takos-git/blob/main/README.md#http-surface"
+            href="https://github.com/takos-inc/takos-git/blob/main/README.md#http-surface"
             class="tg-focus inline-flex min-h-11 min-w-11 items-center justify-center rounded px-1 hover:text-fg sm:min-h-0 sm:min-w-0 sm:px-0"
           >
             MCP docs

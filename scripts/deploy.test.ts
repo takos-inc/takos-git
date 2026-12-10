@@ -120,12 +120,12 @@ function fakeDependencies(options: FakeOptions = {}) {
           ? ok(`${TAG_OBJECT}\trefs/tags/${TAG}\n`)
           : ok();
       }
-      if (invocation === `gh api repos/tako0614/takos-git/git/ref/tags/${TAG}`) {
+      if (invocation === `gh api repos/takos-inc/takos-git/git/ref/tags/${TAG}`) {
         return options.githubTag
           ? ok(JSON.stringify({ ref: `refs/tags/${TAG}` }))
           : fail(1, "gh: Not Found (HTTP 404)");
       }
-      if (invocation === `gh release view ${TAG} --repo tako0614/takos-git`) {
+      if (invocation === `gh release view ${TAG} --repo takos-inc/takos-git`) {
         return options.githubRelease
           ? ok(`Takos Git ${TAG}`)
           : fail(1, "release not found");
@@ -149,11 +149,11 @@ function fakeDependencies(options: FakeOptions = {}) {
       }
       if (invocation.startsWith(`gh release create ${TAG} `)) {
         released = true;
-        return ok(`https://github.com/tako0614/takos-git/releases/tag/${TAG}\n`);
+        return ok(`https://github.com/takos-inc/takos-git/releases/tag/${TAG}\n`);
       }
       if (
         invocation ===
-        `gh release view ${TAG} --repo tako0614/takos-git --json tagName,isDraft,isPrerelease,url,assets`
+        `gh release view ${TAG} --repo takos-inc/takos-git --json tagName,isDraft,isPrerelease,url,assets`
       ) {
         if (!released) return fail(1, "release not found");
         return ok(
@@ -161,11 +161,11 @@ function fakeDependencies(options: FakeOptions = {}) {
             tagName: TAG,
             isDraft: false,
             isPrerelease: false,
-            url: `https://github.com/tako0614/takos-git/releases/tag/${TAG}`,
+            url: `https://github.com/takos-inc/takos-git/releases/tag/${TAG}`,
             assets: [...assetBytes.entries()].map(([name, bytes]) => ({
               name,
               size: bytes.byteLength,
-              url: `https://github.com/tako0614/takos-git/releases/download/${TAG}/${name}`,
+              url: `https://github.com/takos-inc/takos-git/releases/download/${TAG}/${name}`,
             })),
           }),
         );

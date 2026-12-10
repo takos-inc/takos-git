@@ -151,6 +151,25 @@ export class DbClient {
   }
 }
 
+/**
+ * Maximum items per SQL `IN (?, ?, ...)` chunk. Cloudflare D1 caps bound
+ * parameters at 100 per statement, so 90 leaves headroom for accompanying
+ * fixed predicates (e.g. `principal_id = ?`).
+ */
+export const D1_IN_CHUNK = 90;
+
+/** Split a list of values into non-empty chunks safe for a D1 `IN (...)` query. */
+export function chunkForD1In<T>(
+  values: readonly T[],
+  size = D1_IN_CHUNK,
+): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < values.length; i += size) {
+    chunks.push(values.slice(i, i + size));
+  }
+  return chunks;
+}
+
 /** Construct a {@link DbClient} over a raw D1 binding. */
 export function createDbClient(
   binding: D1Binding,

@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 
-import { createDbClient } from "./client.ts";
+import { chunkForD1In, createDbClient, D1_IN_CHUNK } from "./client.ts";
 import { createFakeD1 } from "./fake.ts";
 import { migrationSql } from "./migration-sql.ts";
+import { buildPrincipalLiteMap } from "../features/pulls/dto.ts";
 
 function client() {
   let clock = 1_700_000_000_000;
@@ -82,5 +83,41 @@ describe("D1 metadata plane (fake adapter + baseline schema)", () => {
     const second = db.id();
     expect(second > first || second.slice(0, 10) >= first.slice(0, 10)).toBe(true);
     expect(first).toHaveLength(26);
+  });
+
+  test("chunkForD1In keeps IN queries under D1's 100-bound-parameter ceiling", async () => {
+    const ids = Array.from({ length: 125 }, (_, i) => `p-${i}`);
+    const chunks = chunkForD1In(ids);
+    expect(chunks.length).toBe(2);
+    expect(chunks[0]!.length).toBe(D1_IN_CHUNK);
+    expect(chunks[1]!.length).toBe(35);
+
+    const binding = createFakeD1(migrationSql);
+    const maxObservedParams = { value: 0 };
+    const guardedBinding = {
+      prepare(sql: string) {
+        const stmt = binding.prepare(sql);
+        return {
+          bind(...values: unknown[]) {
+            maxObservedParams.value = Math.max(
+              maxObservedParams.value,
+              values.length,
+            );
+            if (values.length > 100) {
+              throw new Error(`D1 bound parameter ceiling exceeded: ${values.length}`);
+            }
+            return stmt.bind(...values);
+          },
+          first: stmt.first.bind(stmt),
+          all: stmt.all.bind(stmt),
+          run: stmt.run.bind(stmt),
+        };
+      },
+      batch: binding.batch.bind(binding),
+    };
+    const db = createDbClient(guardedBinding);
+    const map = await buildPrincipalLiteMap(db, ids);
+    expect(map.size).toBe(0);
+    expect(maxObservedParams.value).toBeLessThanOrEqual(D1_IN_CHUNK);
   });
 });

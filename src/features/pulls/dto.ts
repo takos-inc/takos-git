@@ -7,7 +7,7 @@
  * "lite" projection for rendering. All timestamps are epoch-ms integers.
  */
 
-import type { DbClient } from "../../db/index.ts";
+import { chunkForD1In, type DbClient } from "../../db/index.ts";
 
 // ============================================================================
 // Row shapes (joined pull_requests + issues)
@@ -138,25 +138,27 @@ export async function buildPrincipalLiteMap(
   const unique = [...new Set(ids.filter((id): id is string => !!id))];
   const map = new Map<string, PrincipalLite>();
   if (unique.length === 0) return map;
-  const placeholders = unique.map(() => "?").join(", ");
-  const rows = await db.query<{
-    id: string;
-    subject: string;
-    kind: string;
-    display_name: string | null;
-    email: string | null;
-  }>(
-    `SELECT id, subject, kind, display_name, email FROM principals WHERE id IN (${placeholders})`,
-    unique,
-  );
-  for (const row of rows) {
-    map.set(row.id, {
-      id: row.id,
-      subject: row.subject,
-      kind: row.kind,
-      displayName: row.display_name,
-      email: row.email,
-    });
+  for (const chunk of chunkForD1In(unique)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = await db.query<{
+      id: string;
+      subject: string;
+      kind: string;
+      display_name: string | null;
+      email: string | null;
+    }>(
+      `SELECT id, subject, kind, display_name, email FROM principals WHERE id IN (${placeholders})`,
+      chunk,
+    );
+    for (const row of rows) {
+      map.set(row.id, {
+        id: row.id,
+        subject: row.subject,
+        kind: row.kind,
+        displayName: row.display_name,
+        email: row.email,
+      });
+    }
   }
   return map;
 }

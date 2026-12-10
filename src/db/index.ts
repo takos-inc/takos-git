@@ -8,7 +8,9 @@
  */
 
 export {
+  chunkForD1In,
   createDbClient,
+  D1_IN_CHUNK,
   DbClient,
   ulid,
   type D1Binding,

@@ -561,4 +561,28 @@ describe("Host-delivered registered callback", () => {
       expect(response?.headers.get("location")).toBeNull();
     });
   }
+
+  test("token exchange transport failure or 5xx returns 503 accounts_unavailable and clears state cookie", async () => {
+    for (const fetchImpl of [
+      async () => {
+        throw new Error("token endpoint unreachable");
+      },
+      async () => new Response(null, { status: 503 }),
+    ] satisfies OAuthFetch[]) {
+      const login = await beginLogin("/repos", delivered);
+      const callback = await handleBrowserAuth(
+        new Request(
+          `https://internal-worker.example/api/auth/callback?code=synthetic-code&state=${encodeURIComponent(login.state)}`,
+          { headers: { cookie: `takos_git_oauth_state=${login.stateCookie}` } },
+        ),
+        delivered,
+        fetchImpl,
+      );
+      expect(callback?.status).toBe(503);
+      expect(await callback?.json()).toEqual({ error: "accounts_unavailable" });
+      expect(callback?.headers.get("set-cookie")).toContain(
+        "takos_git_oauth_state=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure",
+      );
+    }
+  });
 });

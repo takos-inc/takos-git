@@ -11,6 +11,7 @@ const MAX_STATE_LENGTH = 512;
 const MAX_ACCESS_TOKEN_LENGTH = 8 * 1024;
 const MAX_PROFILE_FIELD_LENGTH = 512;
 const MAX_WORKSPACE_MEMBERSHIPS = 256;
+const OAUTH_FETCH_TIMEOUT_MS = 10_000;
 
 export interface BrowserAuthEnv {
   APP_URL?: string;
@@ -63,6 +64,11 @@ type UserInfoReadResult =
   | { readonly kind: "user"; readonly user: UserInfo }
   | { readonly kind: "invalid" }
   | { readonly kind: "unauthorized" }
+  | { readonly kind: "unavailable" };
+
+type TokenExchangeResult =
+  | { readonly kind: "token"; readonly accessToken: string }
+  | { readonly kind: "invalid" }
   | { readonly kind: "unavailable" };
 
 interface StoredSession {
@@ -474,10 +480,10 @@ async function exchangeCode(
   code: string,
   codeVerifier: string,
   fetchImpl: OAuthFetch,
-): Promise<string | null> {
+): Promise<TokenExchangeResult> {
   const issuer = issuerBase(env.OIDC_ISSUER_URL);
   const clientId = configuredValue(env.OIDC_CLIENT_ID);
-  if (!issuer || !clientId) return null;
+  if (!issuer || !clientId) return { kind: "invalid" };
   const body = new URLSearchParams({
     grant_type: "authorization_code",
     code,
@@ -487,25 +493,32 @@ async function exchangeCode(
   });
   const clientSecret = configuredValue(env.OIDC_CLIENT_SECRET);
   if (clientSecret) body.set("client_secret", clientSecret);
-  const response = await fetchImpl(endpoint(issuer, "/oauth/token"), {
-    method: "POST",
-    headers: {
-      accept: "application/json",
-      "content-type": "application/x-www-form-urlencoded",
-    },
-    body,
-    redirect: "manual",
-  });
-  if (response.status !== 200) return null;
+  let response: Response;
+  try {
+    response = await fetchImpl(endpoint(issuer, "/oauth/token"), {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body,
+      redirect: "manual",
+      signal: AbortSignal.timeout(OAUTH_FETCH_TIMEOUT_MS),
+    });
+  } catch {
+    return { kind: "unavailable" };
+  }
+  if (response.status >= 500) return { kind: "unavailable" };
+  if (response.status !== 200) return { kind: "invalid" };
   const payload = await readBoundedJson(response);
-  if (!payload || typeof payload !== "object") return null;
+  if (!payload || typeof payload !== "object") return { kind: "invalid" };
   const accessToken = (payload as Record<string, unknown>).access_token;
   return typeof accessToken === "string" &&
     accessToken.length <= MAX_ACCESS_TOKEN_LENGTH &&
     accessToken.trim() === accessToken &&
     !/\s/u.test(accessToken)
-    ? accessToken
-    : null;
+    ? { kind: "token", accessToken }
+    : { kind: "invalid" };
 }
 
 async function fetchUserInfo(
@@ -524,6 +537,7 @@ async function fetchUserInfo(
         authorization: `Bearer ${accessToken}`,
       },
       redirect: "manual",
+      signal: AbortSignal.timeout(OAUTH_FETCH_TIMEOUT_MS),
     });
   } catch {
     return { kind: "unavailable" };
@@ -865,12 +879,19 @@ export async function handleBrowserAuth(
         "set-cookie": clearCookie(request, STATE_COOKIE),
       });
     }
-    const accessToken = await exchangeCode(
+    const tokenResult = await exchangeCode(
       env,
       code,
       state.codeVerifier,
       fetchImpl,
     );
+    if (tokenResult.kind === "unavailable") {
+      return json({ error: "accounts_unavailable" }, 503, {
+        "set-cookie": clearCookie(request, STATE_COOKIE),
+      });
+    }
+    const accessToken =
+      tokenResult.kind === "token" ? tokenResult.accessToken : null;
     const userInfo = accessToken
       ? await fetchUserInfo(env, accessToken, fetchImpl)
       : null;

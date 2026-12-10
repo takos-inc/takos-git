@@ -13,7 +13,7 @@
  * (`src/worker.ts`) still runs first; repository access is decided here.
  */
 
-import type { DbClient } from "../db/index.ts";
+import { chunkForD1In, type DbClient } from "../db/index.ts";
 import { matchBranchPattern } from "../features/repos/branch-pattern.ts";
 import {
   ACTION_REQUIRED_ROLE,
@@ -217,16 +217,18 @@ async function principalIsPushAllowed(
 ): Promise<boolean> {
   if (allowlist.includes(principalId)) return true;
   if (allowlist.length === 0) return false;
-  const bounded = allowlist.slice(0, 100);
-  const placeholders = bounded.map(() => "?").join(", ");
-  const membership = await db.queryOne<{ allowed: number }>(
-    `SELECT 1 AS allowed
-       FROM team_members
-      WHERE principal_id = ? AND team_id IN (${placeholders})
-      LIMIT 1`,
-    [principalId, ...bounded],
-  );
-  return membership !== null;
+  for (const chunk of chunkForD1In(allowlist)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    const membership = await db.queryOne<{ allowed: number }>(
+      `SELECT 1 AS allowed
+         FROM team_members
+        WHERE principal_id = ? AND team_id IN (${placeholders})
+        LIMIT 1`,
+      [principalId, ...chunk],
+    );
+    if (membership !== null) return true;
+  }
+  return false;
 }
 
 interface BranchProtectionDecision {

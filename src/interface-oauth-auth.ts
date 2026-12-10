@@ -233,6 +233,7 @@ export async function verifyInterfaceOAuthCredential(
         authorization: `Bearer ${token}`,
       },
       redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
     });
     if (response.status !== 200) return { ok: false };
 

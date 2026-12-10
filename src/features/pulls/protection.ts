@@ -11,7 +11,7 @@
  */
 
 import { roleAtLeast, type Role } from "../../contract/v1.ts";
-import type { DbClient } from "../../db/index.ts";
+import { chunkForD1In, type DbClient } from "../../db/index.ts";
 import { diffTrees } from "../../git/tree-diff.ts";
 import { getBlob, getCommitData } from "../../git/object-store.ts";
 import { repositoryObjectStore } from "../../git/repo-object-store.ts";
@@ -244,16 +244,17 @@ async function principalOrTeamAllowed(
 ): Promise<boolean> {
   if (allowlist.includes(principalId)) return true;
   if (allowlist.length === 0) return false;
-  const bounded = allowlist.slice(0, 100);
-  const placeholders = bounded.map(() => "?").join(", ");
-  return (
-    (await db.queryOne<{ allowed: number }>(
+  for (const chunk of chunkForD1In(allowlist)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    const allowed = await db.queryOne<{ allowed: number }>(
       `SELECT 1 AS allowed FROM team_members
         WHERE principal_id = ? AND team_id IN (${placeholders})
         LIMIT 1`,
-      [principalId, ...bounded],
-    )) !== null
-  );
+      [principalId, ...chunk],
+    );
+    if (allowed !== null) return true;
+  }
+  return false;
 }
 
 const CODEOWNERS_PATHS = [
@@ -352,32 +353,35 @@ async function approvedOwnerAliases(
     return { subjects: new Set(), aliases: new Set() };
   }
   const ids = [...reviewerIds];
-  const placeholders = ids.map(() => "?").join(", ");
-  const principals = await db.query<{
-    id: string;
-    subject: string;
-    login: string | null;
-  }>(
-    `SELECT p.id, p.subject, o.login
-       FROM principals p
-       LEFT JOIN owners o ON o.principal_id = p.id AND o.type = 'user'
-      WHERE p.id IN (${placeholders})`,
-    ids,
-  );
-  const teams = await db.query<{ principal_id: string; alias: string }>(
-    `SELECT tm.principal_id, o.login || '/' || t.slug AS alias
-       FROM team_members tm
-       JOIN teams t ON t.id = tm.team_id
-       JOIN owners o ON o.id = t.owner_id
-      WHERE tm.principal_id IN (${placeholders})`,
-    ids,
-  );
-  const subjects = new Set(principals.map((principal) => principal.subject));
+  const subjects = new Set<string>();
   const aliases = new Set<string>();
-  for (const principal of principals) {
-    if (principal.login) aliases.add(principal.login.toLowerCase());
+  for (const chunk of chunkForD1In(ids)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    const principals = await db.query<{
+      id: string;
+      subject: string;
+      login: string | null;
+    }>(
+      `SELECT p.id, p.subject, o.login
+         FROM principals p
+         LEFT JOIN owners o ON o.principal_id = p.id AND o.type = 'user'
+        WHERE p.id IN (${placeholders})`,
+      chunk,
+    );
+    const teams = await db.query<{ principal_id: string; alias: string }>(
+      `SELECT tm.principal_id, o.login || '/' || t.slug AS alias
+         FROM team_members tm
+         JOIN teams t ON t.id = tm.team_id
+         JOIN owners o ON o.id = t.owner_id
+        WHERE tm.principal_id IN (${placeholders})`,
+      chunk,
+    );
+    for (const principal of principals) {
+      subjects.add(principal.subject);
+      if (principal.login) aliases.add(principal.login.toLowerCase());
+    }
+    for (const team of teams) aliases.add(team.alias.toLowerCase());
   }
-  for (const team of teams) aliases.add(team.alias.toLowerCase());
   return { subjects, aliases };
 }
 
