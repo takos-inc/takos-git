@@ -11,8 +11,8 @@ disagree, this document's Decision record wins for the parity build and
 
 1. **Self-hosted Actions runner.** The CI runner is embedded in takos-git's own Worker as
    a Cloudflare Container + Durable Object, dispatched via Queue. It is NOT an external
-   runner Capsule and NOT the Takos agent. This intentionally overrides the
-   `collaborative-hosting.md` M3 wording ("runner Interface を使う Actions dispatch"); that
+   runner Capsule and NOT the Takos agent. This intentionally overrides the earlier
+   `collaborative-hosting.md` M3 wording ("Actions dispatch via an external runner Interface"); that
    section is rewritten to describe the self-hosted runner.
 2. **Takos runtime is retired.** The Takos product's Actions execution layer
    (`TakosRuntimeContainer` / `RUNTIME_HOST` / `src/worker/runtime/queues/workflow-*`,
@@ -750,7 +750,7 @@ Encryption note: `workflow_secrets.value_enc`, `webhooks.secret_enc`, and any In
 
 ### Complete table list (raw SQL is canonical; Drizzle mirror optional)
 
-Identity/namespace: `principals`, `owners`, `org_memberships` · Repos: `repositories`, `repo_counters` · ACL: `repo_collaborators`, `teams`, `team_members`, `team_repo_access`, `branch_protection_rules` · Git projections: `ref_index`, `commit_index`, `git_tags` · Issues: `milestones`, `labels`, `issues`, `issue_assignees`, `issue_labels`, `issue_comments` · PRs: `pull_requests`, `pr_commits`, `pr_reviews`, `pr_review_comments` · Releases: `releases`, `release_assets` · Forks: `repo_forks` · Webhooks: `webhooks`, `webhook_deliveries` · Actions: `workflows`, `workflow_runs`, `workflow_jobs`, `workflow_steps`, `workflow_run_artifacts`, `workflow_secrets` · Checks: `check_runs`, `commit_statuses`.
+Identity/namespace: `principals`, `owners`, `org_memberships` | Repos: `repositories`, `repo_counters` | ACL: `repo_collaborators`, `teams`, `team_members`, `team_repo_access`, `branch_protection_rules` | Git projections: `ref_index`, `commit_index`, `git_tags` | Issues: `milestones`, `labels`, `issues`, `issue_assignees`, `issue_labels`, `issue_comments` | PRs: `pull_requests`, `pr_commits`, `pr_reviews`, `pr_review_comments` | Releases: `releases`, `release_assets` | Forks: `repo_forks` | Webhooks: `webhooks`, `webhook_deliveries` | Actions: `workflows`, `workflow_runs`, `workflow_jobs`, `workflow_steps`, `workflow_run_artifacts`, `workflow_secrets` | Checks: `check_runs`, `commit_statuses`.
 
 **Dropped from the takos source schema** (do not port): `blobs`, `chunks`, `files`, `snapshots`, `index_jobs`-as-code-index, and the `branches`/`commits`/`tags` tables in their authoritative form — the first four were object/code-index duplication that R2 owns; the last three survive only as the explicitly-derived `ref_index` / `commit_index` / `git_tags` caches. All `account_id -> accounts(id)` references and the `'ai'`/`'agent'` author defaults are removed.
 
@@ -1171,14 +1171,14 @@ All emit `409 ref_update_conflict` on CAS miss and enforce branch protection (§
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| GET/POST | `…/issues` | read·write / reader·writer(open) | List (filter state/label/assignee/milestone, cursor) / open |
-| GET/PATCH | `…/issues/:number` | read·write / reader·author\|maintainer | Get / edit title,body,state,assignees,labels,milestone |
+| GET/POST | `…/issues` | read/write / reader/writer(open) | List (filter state/label/assignee/milestone, cursor) / open |
+| GET/PATCH | `…/issues/:number` | read/write / reader/author\|maintainer | Get / edit title,body,state,assignees,labels,milestone |
 | POST | `…/issues/:number/comments` | write / reader | Comment |
 | GET | `…/issues/:number/comments` | read / reader | List comments |
 | PATCH/DELETE | `…/issues/comments/:id` | write / author\|maintainer | Edit/delete comment |
-| GET/POST | `…/labels` | read·admin / reader·maintainer | List / create label |
+| GET/POST | `…/labels` | read/admin / reader/maintainer | List / create label |
 | PATCH/DELETE | `…/labels/:name` | admin / maintainer | Edit/delete |
-| GET/POST | `…/milestones` | read·admin / reader·maintainer | List / create |
+| GET/POST | `…/milestones` | read/admin / reader/maintainer | List / create |
 | PATCH/DELETE | `…/milestones/:number` | admin / maintainer | Edit/close/delete |
 
 Issues share the comment/label/milestone tables with PRs (a PR is an issue with a branch pair), mirroring the GitHub model; comment shape reuses ported `pull-requests/comments.ts`.
@@ -1242,7 +1242,7 @@ advisory and a process lost after commit may omit it, not replay it as a new PR.
 | POST | `…/pulls/:number/merge` | write / maintainer | Merge `merge\|squash\|rebase` (CAS ref write + protection/approval gate) | PORT `merge-handlers.ts:50` + `merge-resolution.ts` |
 | POST | `…/pulls/:number/reviews` | write / reader | Submit review `approved\|changes_requested\|commented` | PORT `reviews.ts:124` (**drop** `ai-review.ts`) |
 | GET | `…/pulls/:number/reviews` | read / reader | List reviews | PORT `reviews.ts:231` |
-| POST/GET | `…/pulls/:number/comments` | write·read / reader | Inline review comments (`file_path`,`line_number`) | PORT `comments.ts` |
+| POST/GET | `…/pulls/:number/comments` | write/read / reader | Inline review comments (`file_path`,`line_number`) | PORT `comments.ts` |
 | PATCH/DELETE | `…/pulls/comments/:id` | write / author\|maintainer | Edit/delete inline comment | NEW |
 
 `POST …/ai-review` (`reviews.ts:279`) is **not ported** — agent-coupled, removed per decision record. Merge honors branch protection required approvals/checks before touching the refs-doc.
@@ -1312,7 +1312,7 @@ The per-step exec contract (`{run,uses,with,env,shell,working-directory,continue
 | GET | `…/commits/:sha/status` | read / reader | Combined status for commit |
 | GET | `…/commits/:sha/statuses` | read / reader | Individual status contexts |
 | POST | `…/commits/:sha/statuses` | admin / writer(app) | Publish a status (`state`, `context`, `target_url`, `description`) |
-| GET/POST | `…/commits/:sha/check-runs` | read·admin / reader·writer(app) | List / create check run |
+| GET/POST | `…/commits/:sha/check-runs` | read/admin / reader/writer(app) | List / create check run |
 | PATCH | `…/check-runs/:id` | admin / writer(app) | Update check-run status/conclusion/output |
 | GET | `…/check-runs/:id` | read / reader | Check-run detail |
 
@@ -1498,7 +1498,7 @@ Because the worker is worker‑first and re‑emits CSP around every ASSETS resp
 
 ## Self-hosted Actions runner
 
-> **Status:** M3 capability, opt-in. This section is the authoritative design for the CI runner and **overrides** the "runner Interface を使う Actions dispatch" wording in `docs/collaborative-hosting.md:95` (see §7 for the rewrite). The runner is embedded in takos-git's own Worker + `main.tf`; it is **not** an external runner Capsule, **not** a Takosumi `Runner`, and **not** the Takos agent.
+> **Status:** M3 capability, opt-in. This section is the authoritative design for the CI runner and **overrides** the earlier "Actions dispatch via an external runner Interface" wording in `docs/collaborative-hosting.md` (see §7 for the rewrite). The runner is embedded in takos-git's own Worker + `main.tf`; it is **not** an external runner Capsule, **not** a Takosumi `Runner`, and **not** the Takos agent.
 
 ### Design decision and invariants
 
@@ -1716,7 +1716,7 @@ Replace the M3 runner bullet (`docs/collaborative-hosting.md:95`) and align the 
 
 - **Migration section, step 5 (line 121):** clarify that the Actions migration ports the pure `takos-actions-engine` and the step executor **into the container**, dropping the `RUNTIME_HOST` per-step network seam (which is a 503 stub in Takos today), and that the Takos `ai-review.ts` path is **not** migrated (agent-coupled).
 
-- **"GitHub 互換にしない" paragraph (lines 107-108):** append that the Actions runner exposes `checks.v1` / `actions.v1` capability surfaces and a fixed embedded `ActionsRunnerProfile` (network/resource/secret policy modeled on Takosumi's `RunnerProfile`), and does not advertise GitHub Actions/REST compatibility.
+- **"Non-GitHub-compatible" scope paragraph:** append that the Actions runner exposes `checks.v1` / `actions.v1` capability surfaces and a fixed embedded `ActionsRunnerProfile` (network/resource/secret policy modeled on Takosumi's `RunnerProfile`), and does not advertise GitHub Actions/REST compatibility.
 
 ---
 
@@ -1782,7 +1782,7 @@ Three concentric layers with three different fates: **(1) the planner is pure an
 
 **Decoupling checklist (Part B).**
 1. **Planner is untouchable and shared** — port `actions-engine/*` byte-for-byte into `src/actions/engine`; the only edit is import specifiers. It has no couplings to sever.
-2. **Replace `WORKFLOW_QUEUE` dispatch with the in-worker DO runner.** This diverges from the roadmap: `docs/collaborative-hosting.md:95` still says "runner Interface を使う Actions dispatch." The DECISION RECORD overrides it — **rewrite that M3 line** to state the runner is self-hosted inside takos-git (Container + Durable Object + `main.tf`), not an external runner Capsule.
+2. **Replace `WORKFLOW_QUEUE` dispatch with the in-worker DO runner.** This diverges from the earlier roadmap wording ("Actions dispatch via an external runner Interface"). The DECISION RECORD overrides it — **rewrite that M3 line** to state the runner is self-hosted inside takos-git (Container + Durable Object + `main.tf`), not an external runner Capsule.
 3. **Replace `RUNTIME_HOST` + `runtime-service.ts` stub** with the runner container; preserve the step payload/response as the dispatch contract (above).
 4. **Rebind all `workflow*` Drizzle tables** (`schema-workflows.ts:23–149`: `workflowArtifacts/Jobs/Runs/Secrets/Steps/workflows`) to takos-git-owned D1. Actions run/job/step/secret/artifact state is takos-git product state (`docs/collaborative-hosting.md:17`), never Takos-owned.
 5. **Rebind all auth.** `requireRepoRead/Write/Admin`, `requireSpaceAccess`, `accountId` → takos-git repo ACL, authorized by browser OIDC session or a `source.git.hosting` Interface OAuth bearer. Never reuse the Takos `Space`/account FK.

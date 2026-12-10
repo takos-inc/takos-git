@@ -1,110 +1,54 @@
-# takos-git web SPA
+# Takos Git Web SPA
 
-The GitHub-like browser SPA for takos-git. **Solid + Vite + Tailwind v4**, served
-by the worker's `ASSETS` binding under a hard CSP (`script-src 'self'`, no inline
-scripts). This is the **Phase-4a shell**: the app shell, design system, typed API
-client, and routing skeleton are complete and frozen; the per-feature views are
-live-wired placeholders that **Phase-4b agents fill in**.
+Browser UI for Takos Git built with **Solid**, **Vite**, and **Tailwind CSS v4**. Built assets are embedded into `dist/worker.js` at build time (or served via `env.ASSETS` in development) under a strict CSP (`script-src 'self'`, no inline scripts, system font stack, no external CDNs).
 
 ## Layout
 
-```
+```text
 web/
-  index.html            # <div id=root> + module script; NO CSP meta (worker owns CSP)
-  vite.config.ts        # solid() + tailwindcss(); dev proxy → :8787; fs.allow for the contract
+  index.html            # Root mount and module entrypoint (Worker owns CSP headers)
+  vite.config.ts        # solid() + tailwindcss(); dev proxy to :8787
   src/
-    index.tsx           # entry: <Router root={AppShell}> + full route table (lazy views)
-    styles.css          # Tailwind v4 + GitHub-ish tokens (light/dark via data-theme)
-    lib/                # Icons.tsx (ported), safeHref, a11y, withTimeout, cn, time, theme
-    api/                # typed fetch client (see below)
-    ui/                # design system (see below)
-    store/              # toast, confirm, session (Solid singletons/context)
-    app/                # AppShell, TopBar, Footer, RepoLayout (+ useRepo)
-    views/              # one folder per feature — 4b fills these
+    index.tsx           # <Router root={AppShell}> and lazy-loaded route table
+    styles.css          # Tailwind v4 design tokens (light/dark via data-theme)
+    lib/                # Icons, safeHref, a11y, timeout, formatting, theme helpers
+    api/                # Typed same-origin cookie-auth wrappers over /api/v1 and /api/auth
+    ui/                 # Shared UI primitives (buttons, boxes, forms, diffs, safe Markdown)
+    store/              # Session, toast, confirm dialog, and tab-scoped recovery state
+    app/                # AppShell, TopBar, Footer, RepoLayout
+    views/              # Feature views: home, code, issues, pulls, actions, releases, settings
 ```
 
-## Design system — `src/ui` (import from `../../ui`)
+## UI Primitives (`src/ui`)
 
-`Button` · `ButtonLink` · `IconButton` · `Link` · `ExternalLink` · `Box`
-(`BoxHeader`/`BoxRow`/`BoxFooter`) · `Card` · `UnderlineNav` · `Tabs` · `Avatar`
-· `Label` · `ColorLabel` · `StateLabel` · `VisibilityBadge` · `Spinner` ·
-`LoadingBlock` · `EmptyState` · `Banner` · `ToastHost` · `ConfirmDialogHost` ·
-`Dialog` · `Menu` · `Pagination` · `RelativeTime` · `Breadcrumb` · `Field` ·
-`TextInput` · `Textarea` · `Select` · `Markdown` (safe, no innerHTML) ·
-`CodeBlock`/`Mono`/`Sha` · `DiffView`/`FileDiffView` (unified-diff hunk renderer).
-Also re-exported: `Icons`, `useToast`, `useConfirmDialog`.
+Exports `Button`, `ButtonLink`, `IconButton`, `Link`, `ExternalLink`, `Box` (`BoxHeader`, `BoxRow`, `BoxFooter`), `Card`, `UnderlineNav`, `Tabs`, `Avatar`, `Label`, `ColorLabel`, `StateLabel`, `VisibilityBadge`, `Spinner`, `LoadingBlock`, `EmptyState`, `Banner`, `ToastHost`, `ConfirmDialogHost`, `Dialog`, `Menu`, `Pagination`, `RelativeTime`, `Breadcrumb`, `Field`, `TextInput`, `Textarea`, `Select`, `Markdown` (safe renderer with no `innerHTML`), `CodeBlock`, `Mono`, `Sha`, `DiffView`, `FileDiffView`, `Icons`, `useToast`, and `useConfirmDialog`.
 
-Tokens live in `styles.css` as `--*` CSS vars surfaced as Tailwind colors
-(`bg-canvas`, `text-fg`, `text-muted`, `border-border`, `text-accent`,
-`bg-*-subtle`, …). The default Tailwind palette (`zinc`, `emerald`, …) is also
-available for ported classes. Dark mode: `lib/theme.ts` stamps a concrete
-`data-theme` on `<html>`; the `dark:` variant keys off it. **System font stack —
-no external fonts.**
+## API Client (`src/api`)
 
-## API client — `src/api` (import from `../../api`)
-
-Thin, typed, same-origin, cookie-auth wrappers over `/api/v1` + `/api/auth`.
-
-| Module | Export | Backs |
+| Module | Exports | Backing Surface |
 | --- | --- | --- |
-| `client.ts` | `api`, `getPage`, `repoPath`, `downloadUrl`, `ApiError` | low-level verbs + pagination + error envelope |
-| `auth.ts` | `fetchSession`, `signInHref`, `signOut` | browser OIDC session |
-| `repos.ts` | `reposApi` | repo CRUD + code browser (tree/blob/commits/commit/compare/branches/tags/raw) |
-| `issues.ts` | `issuesApi` | issues, comments, labels, milestones |
-| `pulls.ts` | `pullsApi` | PRs, diff/files/commits, reviews, merge, conflicts |
-| `releases.ts` | `releasesApi` | releases + assets |
-| `actions.ts` | `actionsApi` | workflows, runs, jobs, logs, artifacts, secrets |
-| `checks.ts` | `checksApi` | check runs + commit statuses |
-| `admin.ts` | `collaboratorsApi`, `branchProtectionApi`, `webhooksApi` | settings sub-tabs |
+| `client.ts` | `api`, `getPage`, `repoPath`, `downloadUrl`, `ApiError` | HTTP verbs, cursor pagination, error envelope |
+| `auth.ts` | `fetchSession`, `signInHref`, `signOut` | OIDC browser session |
+| `repos.ts` | `reposApi` | Repository CRUD and code browser (tree, blob, commits, compare, branches, tags, raw) |
+| `issues.ts` | `issuesApi` | Issues, comments, labels, milestones |
+| `pulls.ts` | `pullsApi` | Pull requests, diffs, files, commits, reviews, merge, conflict resolution |
+| `releases.ts` | `releasesApi` | Releases and release assets |
+| `actions.ts` | `actionsApi` | Workflows, runs, jobs, logs, artifacts, secrets |
+| `checks.ts` | `checksApi` | Check runs and commit statuses |
+| `admin.ts` | `collaboratorsApi`, `branchProtectionApi`, `webhooksApi`, `orgMembersApi` | Repository and organization settings |
 
-**Type sharing.** Core `/api/v1` types (`Role`, `Visibility`, `RepositoryDto`,
-`SCOPES`, pagination, error envelope) are imported **directly** from the worker
-contract `src/contract/v1.ts` via `api/contract.ts` (it is dependency-free, so no
-worker runtime leaks). Feature DTOs (issues/pulls/releases/actions/checks) are
-**mirrored** in `api/types.ts` because their server `features/<x>/dto.ts` files
-import server-only modules; keep the mirror in sync by review.
+Core contract types (`Role`, `Visibility`, `RepositoryDto`, `SCOPES`, pagination, error envelope) are imported directly from `src/contract/v1.ts` via `src/api/contract.ts`. Feature DTOs are mirrored in `src/api/types.ts` to keep Worker runtime dependencies out of browser bundles.
 
-Lists return `{ items, nextCursor }`; use `<Pagination>` + a cursor signal.
-Errors throw `ApiError` (`.status`, `.code`, `.isNotFound`, …) — catch with an
-`ErrorBoundary` or the `Probe` helper.
+## Development and Build
 
-## Routing skeleton & the 4b seam per view
+Run from the repository root:
 
-`<Router root={AppShell}>`. Repo routes nest under `RepoLayout` (owner/repo
-header + visibility badge + tab `UnderlineNav`); nested views read
-`useRepo()` → `{ owner(), repo(), detail(), loading(), refetch() }`. Each view
-is `lazy()`-loaded.
-
-| Route(s) | Placeholder | api-client | Key ui/components to port |
-| --- | --- | --- | --- |
-| `/` | `views/home` `HomeView` (real M1 list) | `reposApi.list` | `Box`, `Pagination`, `RelativeTime` |
-| `/:owner/:repo`, `/tree/:branch/*path`, `/blob/:branch/*path`, `/commits/:branch?`, `/commit/:sha`, `/compare/*spec` | `views/code` `CodeView`/`CommitView` | `reposApi` | FileTree, FileViewer/CodeViewer, CommitList, BranchesTab, `DiffView` |
-| `/:owner/:repo/issues`, `/issues/new`, `/issues/:number` | `views/issues` | `issuesApi` | IssueList/Detail (fresh), `Markdown` |
-| `/:owner/:repo/pulls`, `/pulls/:number`, `/pulls/:number/files` | `views/pulls` | `pullsApi` | PRList/PRDetail/PRComments, `DiffView`, ConflictResolver |
-| `/:owner/:repo/actions`, `/actions/runs/:runId` | `views/actions` | `actionsApi` | ActionsTab, RunsList, RunDetail, JobCard |
-| `/:owner/:repo/releases` | `views/releases` | `releasesApi` | ReleaseList, asset upload |
-| `/:owner/:repo/settings[/collaborators\|/branches\|/webhooks]` | `views/settings` (`SettingsLayout` + panels) | `collaboratorsApi`/`branchProtectionApi`/`webhooksApi` | list + editor panels |
-| `*` | `views/NotFound` | — | — |
-
-Each placeholder renders a `<Seam>` (documents ownership) plus a live `<Probe>`
-API call, so the seam is demonstrably wired. A 4b agent replaces the placeholder
-body, keeps the `useRepo()`/api-client seam, and reuses the design system.
-
-**Shell contract given to every view:** `AppShell` provides session context
-(`useSession()`), top bar, toast + confirm hosts, and a route-transition bar.
-`RepoLayout` provides the repo chrome + `useRepo()`. Views own only their body
-inside the `PageContainer` and must stay CSP-safe: **no inline scripts, no inline
-event-handler attributes in raw HTML, no external hosts** (fonts/CDN/images) —
-everything self-hosted/bundled. Use the `Markdown` component for user text (never
-set `innerHTML`).
-
-## Build / dev
-
-- `bun run dev:web` (from repo root) — Vite dev server, proxies `/api` `/git`
-  `/mcp` `/healthz` to `http://localhost:8787` (`wrangler dev`). Override with
-  `TAKOS_GIT_WORKER_URL`.
-- `bun run build:web` — emits hashed assets to `web/dist/` (served by the worker
-  as embedded, worker-first assets with SPA fallback). Run root `bun run build`
-  for a deployable artifact; the Worker phase verifies the index and module
-  asset hashes.
-- `bun run check:web` — `tsc --noEmit` for the web project.
+```sh
+bun run dev          # Start local Worker + SQLite/filesystem server on :8787
+bun run dev:web      # Start Vite dev server proxying /api, /git, /mcp, /healthz to :8787
+                     # (override target with TAKOS_GIT_WORKER_URL)
+bun run build:web    # Build hashed assets to web/dist/
+bun run build        # Build web/dist/ and embed it into dist/worker.js
+bun run check:web    # Typecheck web/ (tsc --noEmit)
+bun run test:web     # Run web unit tests
+```

@@ -10,6 +10,7 @@
     "build:web": "cd web && bun run build",
     "build": "bun run build:web && bun run build:worker",
     "deploy": "bun scripts/deploy.ts",
+    "dev": "bun run scripts/dev-server.ts",
     "dev:web": "cd web && vite",
     "git:pre-destroy": "bun run scripts/purge-r2-before-destroy.ts",
     "test": "bun test && bun run test:web",

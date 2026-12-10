@@ -1,0 +1,57 @@
+services:
+  takos-git:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: takos-git:local
+    restart: unless-stopped
+    ports:
+      - "${TAKOS_GIT_PORT:-8787}:8787"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8787"
+      DATA_DIR: /data
+      TAKOS_GIT_USE_BUILT_WORKER: "1"
+      APP_URL: "${APP_URL:-http://127.0.0.1:8787}"
+      APP_CAPSULE_ID: "${APP_CAPSULE_ID:-}"
+      APP_WORKSPACE_ID: "${APP_WORKSPACE_ID:-}"
+      OIDC_ISSUER_URL: "${OIDC_ISSUER_URL:-}"
+      OIDC_CLIENT_ID: "${OIDC_CLIENT_ID:-}"
+      OIDC_CLIENT_SECRET: "${OIDC_CLIENT_SECRET:-}"
+      OIDC_REDIRECT_URI: "${OIDC_REDIRECT_URI:-}"
+      APP_SESSION_SECRET: "${APP_SESSION_SECRET:-}"
+      WEBHOOK_SECRET_KEY: "${WEBHOOK_SECRET_KEY:-}"
+      PUBLISHED_MCP_AUTH_TOKEN: "${PUBLISHED_MCP_AUTH_TOKEN:-}"
+    volumes:
+      - takos-git-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bun",
+          "-e",
+          'fetch("http://127.0.0.1:8787/healthz").then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))',
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # Optional self-hosted Actions step executor container (reuses containers/runner/Dockerfile).
+  # Enable with: docker compose -f deploy/docker/compose.yml --profile actions up -d
+  actions-runner:
+    profiles: ["actions"]
+    build:
+      context: ../..
+      dockerfile: containers/runner/Dockerfile
+    image: takos-git-actions-runner:local
+    restart: unless-stopped
+    environment:
+      PORT: "8080"
+      RUNNER_WORKSPACE: /work
+
+volumes:
+  takos-git-data:

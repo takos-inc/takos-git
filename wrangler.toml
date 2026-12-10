@@ -1,0 +1,33 @@
+# Direct Cloudflare Workers deployment via Wrangler.
+# Build first with: `bun run build` (builds web/dist and embeds it into dist/worker.js).
+# Create the backing R2 bucket and D1 database before deploying:
+#   wrangler r2 bucket create takos-git-objects
+#   wrangler d1 create takos-git-metadata
+# Replace <your-d1-database-id> below, then set secrets with `wrangler secret put`:
+#   WEBHOOK_SECRET_KEY, APP_SESSION_SECRET, OIDC_CLIENT_SECRET (if confidential),
+#   and optionally PUBLISHED_MCP_AUTH_TOKEN.
+
+name = "takos-git"
+main = "dist/worker.js"
+compatibility_date = "2026-04-01"
+compatibility_flags = ["global_fetch_strictly_public"]
+
+[vars]
+APP_URL = "https://git.example.com"
+# APP_CAPSULE_ID = "capsule-id"
+# APP_WORKSPACE_ID = "workspace-id"
+# OIDC_ISSUER_URL = "https://accounts.example.com"
+# OIDC_CLIENT_ID = "your-oidc-client-id"
+# OIDC_REDIRECT_URI = "https://git.example.com/api/auth/callback"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "takos-git-objects"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "takos-git-metadata"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[triggers]
+crons = ["* * * * *"]
