@@ -1,0 +1,24 @@
+{
+  "schemaVersion": "tcs.repo/v1",
+  "id": "takos-git",
+  "modulePath": "deploy/takoform-edge-v1",
+  "kind": "storage",
+  "surface": "service",
+  "provider": "edge",
+  "category": "developer",
+  "tags": ["developer", "git", "source", "mcp"],
+  "suggestedName": "git",
+  "name": {
+    "ja": "Takos Git",
+    "en": "Takos Git"
+  },
+  "description": {
+    "ja": "Git Smart HTTP・コードブラウザ・Issue・PR・リリース・Webhook・MCP を備えた、Pure-Edge 構成で動くセルフホスト可能な Git ホスティングサービスです。",
+    "en": "A pure-edge collaborative Git hosting service with Git Smart HTTP, code browser, issues, pull requests, releases, webhooks, and a Streamable HTTP MCP server."
+  },
+  "badge": {
+    "ja": "すぐ試せる",
+    "en": "Quick start"
+  },
+  "iconUrl": "public/icons/takos-git.svg"
+}
