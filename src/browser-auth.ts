@@ -147,9 +147,32 @@ function registeredCallback(env: BrowserAuthEnv): URL | null {
   } catch { return null; }
 }
 
-/** Host-delivered registration supplies the public origin before endpoint activation. */
-export function browserPublicOrigin(env: BrowserAuthEnv): string | undefined {
-  if (env.OIDC_REDIRECT_URI === undefined) return publicOrigin(env.APP_URL)?.origin;
+/**
+ * Resolve the canonical public HTTPS origin for browser OIDC flows.
+ * - If OIDC_REDIRECT_URI is declared, it is authoritative (and must agree with APP_URL if set).
+ * - Else if APP_URL is declared, it is authoritative.
+ * - Else (Takosumi v2.6 output-backed OIDC on a Host-assigned WorkerEndpoint where
+ *   neither APP_URL nor OIDC_REDIRECT_URI is delivered), derive the canonical HTTPS
+ *   origin from the incoming HTTPS request URL.
+ */
+export function browserPublicOrigin(
+  env: BrowserAuthEnv,
+  requestUrl?: string,
+): string | undefined {
+  if (env.OIDC_REDIRECT_URI === undefined) {
+    if (env.APP_URL !== undefined) return publicOrigin(env.APP_URL)?.origin;
+    if (!requestUrl) return undefined;
+    try {
+      const req = new URL(requestUrl);
+      return req.protocol === "https:" &&
+        req.username === "" &&
+        req.password === ""
+        ? req.origin
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
   const callback = registeredCallback(env);
   if (!callback) return undefined;
   if (env.APP_URL !== undefined) {
@@ -159,10 +182,13 @@ export function browserPublicOrigin(env: BrowserAuthEnv): string | undefined {
   return callback.origin;
 }
 
-export function browserAuthMissing(env: BrowserAuthEnv): readonly string[] {
+export function browserAuthMissing(
+  env: BrowserAuthEnv,
+  requestUrl?: string,
+): readonly string[] {
   const missing: string[] = [];
   if (env.OIDC_REDIRECT_URI !== undefined && !registeredCallback(env)) missing.push("OIDC_REDIRECT_URI");
-  else if (!browserPublicOrigin(env)) missing.push("APP_URL");
+  else if (!browserPublicOrigin(env, requestUrl)) missing.push("APP_URL");
   if (!issuerBase(env.OIDC_ISSUER_URL)) missing.push("OIDC_ISSUER_URL");
   const clientId = configuredValue(env.OIDC_CLIENT_ID);
   if (!clientId || clientId.length > 512) missing.push("OIDC_CLIENT_ID");
@@ -179,8 +205,11 @@ export function browserAuthMissing(env: BrowserAuthEnv): readonly string[] {
   return missing;
 }
 
-export function browserAuthConfigured(env: BrowserAuthEnv): boolean {
-  return browserAuthMissing(env).length === 0;
+export function browserAuthConfigured(
+  env: BrowserAuthEnv,
+  requestUrl?: string,
+): boolean {
+  return browserAuthMissing(env, requestUrl).length === 0;
 }
 
 function base64Url(bytes: Uint8Array): string {
@@ -396,8 +425,8 @@ function safeReturnTo(value: string | null): string {
   }
 }
 
-function callbackUrl(env: BrowserAuthEnv): string {
-  const origin = browserPublicOrigin(env);
+function callbackUrl(env: BrowserAuthEnv, requestUrl?: string): string {
+  const origin = browserPublicOrigin(env, requestUrl);
   if (!origin) return "";
   return env.OIDC_REDIRECT_URI ?? new URL("/api/auth/callback", origin).href;
 }
@@ -480,6 +509,7 @@ async function exchangeCode(
   code: string,
   codeVerifier: string,
   fetchImpl: OAuthFetch,
+  requestUrl?: string,
 ): Promise<TokenExchangeResult> {
   const issuer = issuerBase(env.OIDC_ISSUER_URL);
   const clientId = configuredValue(env.OIDC_CLIENT_ID);
@@ -488,7 +518,7 @@ async function exchangeCode(
     grant_type: "authorization_code",
     code,
     client_id: clientId,
-    redirect_uri: callbackUrl(env),
+    redirect_uri: callbackUrl(env, requestUrl),
     code_verifier: codeVerifier,
   });
   const clientSecret = configuredValue(env.OIDC_CLIENT_SECRET);
@@ -767,9 +797,12 @@ function json(body: unknown, status = 200, headers?: HeadersInit): Response {
   });
 }
 
-function authUnavailable(env: BrowserAuthEnv): Response {
+function authUnavailable(env: BrowserAuthEnv, requestUrl?: string): Response {
   return json(
-    { error: "browser_auth_unconfigured", missing: browserAuthMissing(env) },
+    {
+      error: "browser_auth_unconfigured",
+      missing: browserAuthMissing(env, requestUrl),
+    },
     503,
   );
 }
@@ -808,12 +841,17 @@ export async function handleBrowserAuth(
               email: session.email,
             },
           }
-        : { authenticated: false, configured: browserAuthConfigured(env) },
+        : {
+            authenticated: false,
+            configured: browserAuthConfigured(env, request.url),
+          },
     );
   }
 
   if (request.method === "GET" && url.pathname === "/api/auth/login") {
-    if (!browserAuthConfigured(env)) return authUnavailable(env);
+    if (!browserAuthConfigured(env, request.url)) {
+      return authUnavailable(env, request.url);
+    }
     const issuer = issuerBase(env.OIDC_ISSUER_URL) as URL;
     const clientId = configuredValue(env.OIDC_CLIENT_ID) as string;
     const sessionSecret = configuredValue(env.APP_SESSION_SECRET) as string;
@@ -827,7 +865,7 @@ export async function handleBrowserAuth(
     const authorize = endpoint(issuer, "/oauth/authorize");
     authorize.searchParams.set("response_type", "code");
     authorize.searchParams.set("client_id", clientId);
-    authorize.searchParams.set("redirect_uri", callbackUrl(env));
+    authorize.searchParams.set("redirect_uri", callbackUrl(env, request.url));
     authorize.searchParams.set("scope", "openid profile email");
     authorize.searchParams.set("state", state.state);
     authorize.searchParams.set(
@@ -851,7 +889,9 @@ export async function handleBrowserAuth(
   }
 
   if (request.method === "GET" && url.pathname === "/api/auth/callback") {
-    if (!browserAuthConfigured(env)) return authUnavailable(env);
+    if (!browserAuthConfigured(env, request.url)) {
+      return authUnavailable(env, request.url);
+    }
     const sessionSecret = configuredValue(env.APP_SESSION_SECRET) as string;
     const stateCookie = parseCookie(
       request.headers.get("cookie"),
@@ -884,6 +924,7 @@ export async function handleBrowserAuth(
       code,
       state.codeVerifier,
       fetchImpl,
+      request.url,
     );
     if (tokenResult.kind === "unavailable") {
       return json({ error: "accounts_unavailable" }, 503, {
