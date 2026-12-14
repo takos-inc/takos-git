@@ -14,16 +14,6 @@ mock_provider "edge" {
       id = "uid-db-git"
     }
   }
-  mock_resource "edge_sqlite_migration_set" {
-    defaults = {
-      id = "uid-migset-git"
-    }
-  }
-  mock_resource "edge_sqlite_migration_application" {
-    defaults = {
-      id = "uid-migapp-git"
-    }
-  }
   mock_resource "edge_at_least_once_queue" {
     defaults = {
       id = "uid-queue-git"
@@ -116,8 +106,8 @@ run "default_metadata_and_oidc_plan" {
   }
 
   assert {
-    condition     = edge_worker_cron_trigger.maintenance.spec.cron == "* * * * *"
-    error_message = "Expected 1-minute maintenance cron trigger."
+    condition     = length(edge_worker_cron_trigger.maintenance) == 1 && edge_worker_cron_trigger.maintenance[0].spec.cron == "* * * * *"
+    error_message = "Expected 1-minute maintenance cron trigger when metadata is enabled."
   }
 }
 
@@ -137,8 +127,8 @@ run "custom_domain_and_standalone_mcp" {
   }
 
   assert {
-    condition     = length(edge_sqlite_database.metadata) == 0
-    error_message = "Expected no SQLite database when enable_metadata is false."
+    condition     = length(edge_sqlite_database.metadata) == 0 && length(edge_worker_cron_trigger.maintenance) == 0
+    error_message = "Expected no SQLite database or maintenance cron trigger when enable_metadata is false."
   }
 
   assert {
@@ -154,7 +144,7 @@ run "actions_stack_enabled" {
     project_name         = "acme-git"
     enable_metadata      = true
     enable_actions       = true
-    actions_runner_image = "ghcr.io/takos-inc/takos-git-runner:0.5.2@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    actions_runner_image = "ghcr.io/takos-inc/takos-git-runner:0.6.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   }
 
   assert {

@@ -62,39 +62,10 @@ variable "worker_manifest_sha256" {
 }
 
 variable "enable_metadata" {
-  description = "Provision the SQLite/D1 metadata plane (DB binding) for repositories, ACLs, issues, PRs, reviews, releases, webhooks, and checks. Git objects and refs remain authoritative in BUCKET."
+  description = "Provision the SQLite/D1 metadata plane (DB binding) for repositories, ACLs, issues, PRs, reviews, releases, webhooks, and checks. The Worker applies forward-only migrations idempotently on first use via its schema_migrations ledger; Git objects and refs remain authoritative in BUCKET."
   type        = bool
   default     = true
   nullable    = false
-}
-
-variable "schema_manifest_url" {
-  description = "Optional public HTTPS URL of a SQLiteMigrationSet/1.0.0 JSON manifest. Leave empty to rely on the Worker's built-in idempotent forward-only migration runner."
-  type        = string
-  default     = ""
-  nullable    = false
-
-  validation {
-    condition = var.schema_manifest_url == "" || (
-      length(var.schema_manifest_url) <= 8192 &&
-      can(regex("^https://[A-Za-z0-9][A-Za-z0-9.-]*\\.[A-Za-z0-9-]+(/[^?#[:space:]]*)?$", var.schema_manifest_url)) &&
-      !can(regex("^https://[0-9]+(\\.[0-9]+){3}(/|$)", var.schema_manifest_url)) &&
-      !can(regex("^https://[^/:?#]+\\.(localhost|local|internal|lan|home\\.arpa|test|invalid|example)(/|$)", lower(var.schema_manifest_url)))
-    )
-    error_message = "schema_manifest_url must be empty or a public-DNS https URL with no port, credentials, query, or fragment."
-  }
-}
-
-variable "schema_manifest_sha256" {
-  description = "Lowercase 64-hex SHA-256 digest of schema_manifest_url. Required when schema_manifest_url is set."
-  type        = string
-  default     = ""
-  nullable    = false
-
-  validation {
-    condition     = var.schema_manifest_sha256 == "" || can(regex("^[0-9a-f]{64}$", var.schema_manifest_sha256))
-    error_message = "schema_manifest_sha256 must be empty or a 64-character lowercase hexadecimal SHA-256 digest."
-  }
 }
 
 variable "maintenance_cron" {
@@ -221,7 +192,7 @@ variable "enable_actions" {
 }
 
 variable "actions_runner_image" {
-  description = "Digest-pinned OCI image reference built from containers/runner/Dockerfile (e.g. ghcr.io/takos-inc/takos-git-runner:0.5.2@sha256:<digest>). Required when enable_actions = true."
+  description = "Digest-pinned OCI image reference built from containers/runner/Dockerfile (e.g. ghcr.io/takos-inc/takos-git-runner:0.6.0@sha256:<digest>). Required when enable_actions = true."
   type        = string
   default     = ""
   nullable    = false

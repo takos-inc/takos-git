@@ -4,7 +4,7 @@ terraform {
   required_providers {
     edge = {
       source  = "registry.opentofu.org/takos-inc/edge"
-      version = "~> 1.0"
+      version = ">= 1.1.0, < 2.0.0"
     }
     random = {
       source  = "registry.opentofu.org/hashicorp/random"
@@ -17,12 +17,6 @@ locals {
   worker_artifact = {
     url    = var.worker_manifest_url
     sha256 = var.worker_manifest_sha256
-  }
-
-  has_schema_manifest = var.enable_metadata && trimspace(var.schema_manifest_url) != ""
-  schema_artifact = {
-    url    = trimspace(var.schema_manifest_url)
-    sha256 = trimspace(var.schema_manifest_sha256)
   }
 
   accounts_issuer_url = trimsuffix(trimspace(var.takosumi_accounts_issuer_url), "/")
@@ -51,7 +45,7 @@ locals {
   effective_actions_runner = local.has_actions_runner_var ? trimspace(var.actions_runner_secret) : (local.allocate_actions_runner ? random_bytes.actions_runner_secret[0].hex : "")
   effective_actions_key    = local.has_actions_secrets_var ? trimspace(var.actions_secrets_key) : (local.allocate_actions_secrets ? random_bytes.actions_secrets_key[0].hex : "")
 
-  worker_handlers = var.enable_actions ? ["fetch", "scheduled", "queue"] : ["fetch", "scheduled"]
+  worker_handlers = var.enable_actions ? ["fetch", "scheduled", "queue"] : (var.enable_metadata ? ["fetch", "scheduled"] : ["fetch"])
 
   canonical_app_url = var.app_url != "" ? var.app_url : (local.custom_domain != "" ? "https://${local.custom_domain}" : "")
 
@@ -91,7 +85,6 @@ locals {
   }
 
   worker_bundle_revision = substr(sha256(jsonencode(local.worker_artifact)), 0, 16)
-  schema_revision        = local.has_schema_manifest ? substr(sha256(jsonencode(local.schema_artifact)), 0, 16) : ""
 
   worker_version_name = "${var.project_name}-ver-${substr(sha256(jsonencode({
     bundle                 = local.worker_bundle_revision
@@ -134,32 +127,6 @@ resource "edge_object_bucket" "objects" {
 resource "edge_sqlite_database" "metadata" {
   count = var.enable_metadata ? 1 : 0
   name  = "${var.project_name}-metadata"
-}
-
-resource "edge_sqlite_migration_set" "metadata" {
-  count = local.has_schema_manifest ? 1 : 0
-  name  = "${var.project_name}-schema-${local.schema_revision}"
-  spec = {
-    artifact = local.schema_artifact
-  }
-
-  lifecycle {
-    create_before_destroy = true
-
-    precondition {
-      condition     = trimspace(var.schema_manifest_sha256) != ""
-      error_message = "schema_manifest_sha256 is required whenever schema_manifest_url is set."
-    }
-  }
-}
-
-resource "edge_sqlite_migration_application" "metadata" {
-  count = local.has_schema_manifest ? 1 : 0
-  name  = "${var.project_name}-schema-apply-${local.schema_revision}"
-  spec = {
-    database      = { resource_uid = edge_sqlite_database.metadata[0].id }
-    migration_set = { resource_uid = edge_sqlite_migration_set.metadata[0].id }
-  }
 }
 
 resource "edge_object_bucket" "actions" {
@@ -302,8 +269,6 @@ resource "edge_worker_version" "worker" {
     ] : []
   }
 
-  depends_on = [edge_sqlite_migration_application.metadata]
-
   lifecycle {
     create_before_destroy = true
 
@@ -364,7 +329,8 @@ resource "edge_worker_custom_domain" "worker" {
 }
 
 resource "edge_worker_cron_trigger" "maintenance" {
-  name = "${var.project_name}-maintenance"
+  count = var.enable_metadata ? 1 : 0
+  name  = "${var.project_name}-maintenance"
   spec = {
     worker = {
       resource_uid = edge_module_worker.worker.id
