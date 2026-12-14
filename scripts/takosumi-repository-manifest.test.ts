@@ -12,11 +12,27 @@ const options = JSON.parse(
 ) as { options: Array<{ source: { path: string } }> };
 const moduleSources: Record<string, string> = {
   "deploy/takoform-v1": await readFile(new URL("deploy/takoform-v1/main.tf", root), "utf8"),
+  "deploy/takoform-edge-v1": await readFile(new URL("deploy/takoform-edge-v1/variables.tf", root), "utf8"),
   ".": await readFile(new URL("main.tf", root), "utf8"),
   "deploy/takoform": await readFile(
     new URL("deploy/takoform/main.tf", root),
     "utf8",
   ),
+};
+const edgeOutputsSource = await readFile(
+  new URL("deploy/takoform-edge-v1/outputs.tf", root),
+  "utf8",
+);
+const tcs = JSON.parse(
+  await readFile(new URL(".well-known/tcs.json", root), "utf8"),
+) as {
+  schemaVersion: string;
+  id: string;
+  modulePath: string;
+  kind: string;
+  surface: string;
+  provider: string;
+  iconUrl: string;
 };
 
 test("Takos Git publishes a closed Repository manifest", () => {
@@ -25,7 +41,7 @@ test("Takos Git publishes a closed Repository manifest", () => {
     "install",
     "kind",
   ]);
-  expect(manifest.apiVersion).toBe("takosumi.com/v2.5");
+  expect(manifest.apiVersion).toBe("takosumi.com/v2.6");
   expect(manifest.kind).toBe("Repository");
   expect(Object.keys(manifest.install)).toEqual(["modules"]);
   expect(manifest.install.defaultModule).toBeUndefined();
@@ -34,6 +50,7 @@ test("Takos Git publishes a closed Repository manifest", () => {
     ".",
     "deploy/takoform",
     "deploy/takoform-v1",
+    "deploy/takoform-edge-v1",
   ]);
   for (const option of options.options) {
     expect(manifest.install.modules[option.source.path]).toBeDefined();
@@ -192,6 +209,7 @@ interface RepositoryModule {
   requires?: Array<{
     kind: string;
     callbackPath?: string;
+    originOutput?: string;
     deliver: { variables?: Record<string, string>; bindings?: Record<string, string> };
   }>;
   inputs: Array<{
@@ -226,4 +244,40 @@ test("current Host module requests private registration and a source-built Suite
     issuerUrl: "OIDC_ISSUER_URL", clientId: "OIDC_CLIENT_ID", ownerSubject: "OIDC_OWNER_SUB", redirectUri: "OIDC_REDIRECT_URI",
   });
   expect(module.interfaces?.map(entry => entry.spec.type)).toEqual(["interface.ui.surface", "source.git.smart_http", "mcp.server"]);
+});
+
+test("Pure-Edge module declares v2.6 OIDC, ordinary outputs, and TCS catalog metadata", async () => {
+  const module = manifest.install.modules["deploy/takoform-edge-v1"]!;
+  expect(options.options.some((option) => option.source.path === "deploy/takoform-edge-v1")).toBe(true);
+  const oidc = module.requires?.find((entry) => entry.kind === "identity.oidc");
+  expect(oidc?.callbackPath).toBe("/api/auth/callback");
+  expect(oidc?.originOutput).toBe("launch_url");
+  expect(oidc?.deliver.variables).toEqual({
+    issuerUrl: "takosumi_accounts_issuer_url",
+    clientId: "takosumi_accounts_client_id",
+    ownerSubject: "takosumi_accounts_owner_sub",
+  });
+  expect(module.interfaces?.map((entry) => entry.spec.type)).toEqual([
+    "interface.ui.surface",
+    "source.git.smart_http",
+    "mcp.server",
+  ]);
+  const outputs = new Set(
+    Array.from(
+      edgeOutputsSource.matchAll(/output\s+"([^"]+)"\s*\{/g),
+      (match) => match[1],
+    ),
+  );
+  expect(outputs.has("launch_url")).toBe(true);
+  for (const entry of module.interfaces ?? []) {
+    for (const input of Object.values(entry.spec.inputs)) {
+      expect(input.outputName).toBeDefined();
+      expect(outputs.has(input.outputName!)).toBe(true);
+    }
+  }
+  expect(tcs.schemaVersion).toBe("tcs.repo/v1");
+  expect(tcs.id).toBe("takos-git");
+  expect(tcs.modulePath).toBe("deploy/takoform-edge-v1");
+  expect(tcs.provider).toBe("edge");
+  expect(await Bun.file(new URL(tcs.iconUrl, root)).exists()).toBe(true);
 });

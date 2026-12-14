@@ -91,9 +91,9 @@ wrangler d1 create takos-git-metadata
 wrangler deploy
 ```
 
-### 4. Takoform Edge v1 / Takosumi
+### 4. Takoform Edge v1 / Takosumi (Pure-Edge)
 
-Deploy on any Takoform Edge Forms `1.0.0` host (including Takoserver) via [`deploy/takoform-edge-v1/`](deploy/takoform-edge-v1/README.md):
+Deploy with zero containers on any Takoform Edge Forms `1.0.0` host (including Takoserver) via [`deploy/takoform-edge-v1/`](deploy/takoform-edge-v1/README.md). The module defaults to the immutable pinned `WorkerBundle/1.0.0` manifest committed in this repository:
 
 ```sh
 export TAKOFORM_ENDPOINT="https://api.takoserver.com"
@@ -102,14 +102,12 @@ export TAKOFORM_ALLOWANCE_ID="<allowance-id>"
 
 tofu -chdir=deploy/takoform-edge-v1 init
 tofu -chdir=deploy/takoform-edge-v1 apply \
-  -var worker_manifest_url="https://artifacts.example.com/takos-git/worker-manifest.json" \
-  -var worker_manifest_sha256="<64-hex-sha256>" \
   -var takosumi_capsule_id="<capsule-id>" \
   -var takosumi_accounts_issuer_url="https://accounts.example.com" \
   -var takosumi_accounts_client_id="<oidc-client-id>"
 ```
 
-For Takosumi catalog/install compatibility, the repository also maintains root `main.tf` (release-locked Cloudflare module, see [`docs/deploy.md`](docs/deploy.md)), `deploy/takoform-v1/` (current-source Takoform Host module), `deploy/takoform/`, `install-options.json`, and `.well-known/takosumi.json`.
+For Takosumi catalog and multi-target compatibility, the repository also maintains `.well-known/tcs.json`, `.well-known/takosumi.json`, `install-options.json`, root `main.tf` (release-locked Cloudflare module, see [`docs/deploy.md`](docs/deploy.md)), `deploy/takoform-v1/`, and `deploy/takoform/`.
 
 ## HTTP Surface
 

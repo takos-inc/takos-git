@@ -70,9 +70,18 @@ mock_provider "edge" {
   }
 }
 
-variables {
-  worker_manifest_url    = "https://artifacts.acme.org/takos-git/worker-manifest.json"
-  worker_manifest_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+run "default_zero_config_pinned_artifact_plan" {
+  command = plan
+
+  assert {
+    condition     = startswith(edge_worker_bundle.worker.spec.artifact.url, "https://raw.githubusercontent.com/takos-inc/takos-git/") && can(regex("^[0-9a-f]{64}$", edge_worker_bundle.worker.spec.artifact.sha256))
+    error_message = "Expected pinned immutable raw.githubusercontent.com worker manifest default and SHA-256."
+  }
+
+  assert {
+    condition     = edge_object_bucket.objects.name == "takos-git-objects" && length(edge_sqlite_database.metadata) == 1 && length(edge_container.actions_runner) == 0
+    error_message = "Expected Pure-Edge defaults: BUCKET + DB and zero containers."
+  }
 }
 
 run "default_metadata_and_oidc_plan" {
