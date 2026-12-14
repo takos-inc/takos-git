@@ -8,7 +8,7 @@ import { RELEASE_SURFACE, runDeploy } from "./deploy";
 
 const COMMIT = "1234567890abcdef1234567890abcdef12345678";
 const TAG_OBJECT = "abcdef1234567890abcdef1234567890abcdef12";
-const TAG = "v0.5.2";
+const TAG = "v0.6.0";
 const ARTIFACT = new TextEncoder().encode("export default { fetch(){}, scheduled(){} };\n");
 const CHECKSUM = new TextEncoder().encode(
   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  worker.js\n",
@@ -64,7 +64,7 @@ function fakeDependencies(options: FakeOptions = {}) {
   ]);
 
   const dependencies: DeployDependencies = {
-    readVersion: () => "0.5.2",
+    readVersion: () => "0.6.0",
     stdout: (text) => stdout.push(text),
     stderr: (text) => stderr.push(text),
     async prepareCandidate(commit, tag) {
