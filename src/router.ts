@@ -137,8 +137,8 @@ function bearerToken(request: Request): string | null {
   return match?.[1]?.trim() || null;
 }
 
-function hostingAudience(env: RouterEnv): string {
-  return interfaceAudience(env.APP_URL, "/api/v1");
+function hostingAudience(env: RouterEnv, requestUrl?: string): string {
+  return interfaceAudience(env.APP_URL, "/api/v1", requestUrl);
 }
 
 /** Interface scope ceiling a route enforces: explicit, else derived from action. */
@@ -407,7 +407,7 @@ async function authenticate(
       }),
     };
   }
-  const audience = hostingAudience(env);
+  const audience = hostingAudience(env, request.url);
   if (
     !hasValidInterfaceOAuthConfiguration({
       issuerUrl: env.OIDC_ISSUER_URL,

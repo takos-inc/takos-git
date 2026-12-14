@@ -3745,9 +3745,19 @@ function registeredCallback(env) {
     return null;
   }
 }
-function browserPublicOrigin(env) {
-  if (env.OIDC_REDIRECT_URI === undefined)
-    return publicOrigin(env.APP_URL)?.origin;
+function browserPublicOrigin(env, requestUrl) {
+  if (env.OIDC_REDIRECT_URI === undefined) {
+    if (env.APP_URL !== undefined)
+      return publicOrigin(env.APP_URL)?.origin;
+    if (!requestUrl)
+      return;
+    try {
+      const req = new URL(requestUrl);
+      return req.protocol === "https:" && req.username === "" && req.password === "" ? req.origin : undefined;
+    } catch {
+      return;
+    }
+  }
   const callback = registeredCallback(env);
   if (!callback)
     return;
@@ -3758,11 +3768,11 @@ function browserPublicOrigin(env) {
   }
   return callback.origin;
 }
-function browserAuthMissing(env) {
+function browserAuthMissing(env, requestUrl) {
   const missing = [];
   if (env.OIDC_REDIRECT_URI !== undefined && !registeredCallback(env))
     missing.push("OIDC_REDIRECT_URI");
-  else if (!browserPublicOrigin(env))
+  else if (!browserPublicOrigin(env, requestUrl))
     missing.push("APP_URL");
   if (!issuerBase(env.OIDC_ISSUER_URL))
     missing.push("OIDC_ISSUER_URL");
@@ -3778,8 +3788,8 @@ function browserAuthMissing(env) {
   }
   return missing;
 }
-function browserAuthConfigured(env) {
-  return browserAuthMissing(env).length === 0;
+function browserAuthConfigured(env, requestUrl) {
+  return browserAuthMissing(env, requestUrl).length === 0;
 }
 function base64Url(bytes) {
   let binary = "";
@@ -3919,8 +3929,8 @@ function safeReturnTo(value) {
     return "/";
   }
 }
-function callbackUrl(env) {
-  const origin = browserPublicOrigin(env);
+function callbackUrl(env, requestUrl) {
+  const origin = browserPublicOrigin(env, requestUrl);
   if (!origin)
     return "";
   return env.OIDC_REDIRECT_URI ?? new URL("/api/auth/callback", origin).href;
@@ -3981,7 +3991,7 @@ function boundedClaimId(value) {
 function optionalProfileField(value) {
   return typeof value === "string" && value.length <= MAX_PROFILE_FIELD_LENGTH ? value : null;
 }
-async function exchangeCode(env, code, codeVerifier, fetchImpl) {
+async function exchangeCode(env, code, codeVerifier, fetchImpl, requestUrl) {
   const issuer = issuerBase(env.OIDC_ISSUER_URL);
   const clientId = configuredValue(env.OIDC_CLIENT_ID);
   if (!issuer || !clientId)
@@ -3990,7 +4000,7 @@ async function exchangeCode(env, code, codeVerifier, fetchImpl) {
     grant_type: "authorization_code",
     code,
     client_id: clientId,
-    redirect_uri: callbackUrl(env),
+    redirect_uri: callbackUrl(env, requestUrl),
     code_verifier: codeVerifier
   });
   const clientSecret = configuredValue(env.OIDC_CLIENT_SECRET);
@@ -4186,8 +4196,11 @@ function json2(body, status = 200, headers) {
     headers: responseHeaders
   });
 }
-function authUnavailable(env) {
-  return json2({ error: "browser_auth_unconfigured", missing: browserAuthMissing(env) }, 503);
+function authUnavailable(env, requestUrl) {
+  return json2({
+    error: "browser_auth_unconfigured",
+    missing: browserAuthMissing(env, requestUrl)
+  }, 503);
 }
 async function handleBrowserAuth(request, env, fetchImpl = fetch) {
   const url = new URL(request.url);
@@ -4214,11 +4227,15 @@ async function handleBrowserAuth(request, env, fetchImpl = fetch) {
         name: session.name,
         email: session.email
       }
-    } : { authenticated: false, configured: browserAuthConfigured(env) });
+    } : {
+      authenticated: false,
+      configured: browserAuthConfigured(env, request.url)
+    });
   }
   if (request.method === "GET" && url.pathname === "/api/auth/login") {
-    if (!browserAuthConfigured(env))
-      return authUnavailable(env);
+    if (!browserAuthConfigured(env, request.url)) {
+      return authUnavailable(env, request.url);
+    }
     const issuer = issuerBase(env.OIDC_ISSUER_URL);
     const clientId = configuredValue(env.OIDC_CLIENT_ID);
     const sessionSecret = configuredValue(env.APP_SESSION_SECRET);
@@ -4232,7 +4249,7 @@ async function handleBrowserAuth(request, env, fetchImpl = fetch) {
     const authorize = endpoint(issuer, "/oauth/authorize");
     authorize.searchParams.set("response_type", "code");
     authorize.searchParams.set("client_id", clientId);
-    authorize.searchParams.set("redirect_uri", callbackUrl(env));
+    authorize.searchParams.set("redirect_uri", callbackUrl(env, request.url));
     authorize.searchParams.set("scope", "openid profile email");
     authorize.searchParams.set("state", state.state);
     authorize.searchParams.set("code_challenge", await sha256Base64Url(codeVerifier));
@@ -4247,8 +4264,9 @@ async function handleBrowserAuth(request, env, fetchImpl = fetch) {
     });
   }
   if (request.method === "GET" && url.pathname === "/api/auth/callback") {
-    if (!browserAuthConfigured(env))
-      return authUnavailable(env);
+    if (!browserAuthConfigured(env, request.url)) {
+      return authUnavailable(env, request.url);
+    }
     const sessionSecret = configuredValue(env.APP_SESSION_SECRET);
     const stateCookie = parseCookie(request.headers.get("cookie"), STATE_COOKIE);
     const state = stateCookie ? stateCookie.length <= MAX_COOKIE_VALUE_BYTES ? await unseal(stateCookie, sessionSecret, "state") : null : null;
@@ -4259,7 +4277,7 @@ async function handleBrowserAuth(request, env, fetchImpl = fetch) {
         "set-cookie": clearCookie(request, STATE_COOKIE)
       });
     }
-    const tokenResult = await exchangeCode(env, code, state.codeVerifier, fetchImpl);
+    const tokenResult = await exchangeCode(env, code, state.codeVerifier, fetchImpl, request.url);
     if (tokenResult.kind === "unavailable") {
       return json2({ error: "accounts_unavailable" }, 503, {
         "set-cookie": clearCookie(request, STATE_COOKIE)
@@ -4358,8 +4376,8 @@ function bearerToken2(request) {
   const match = /^Bearer\s+(.+)$/iu.exec(request.headers.get("authorization") ?? "");
   return match?.[1]?.trim() || null;
 }
-function hostingAudience(env) {
-  return interfaceAudience(env.APP_URL, "/api/v1");
+function hostingAudience(env, requestUrl) {
+  return interfaceAudience(env.APP_URL, "/api/v1", requestUrl);
 }
 function routeScope(route) {
   if (route.scope)
@@ -4533,7 +4551,7 @@ async function authenticate(def, input) {
       })
     };
   }
-  const audience = hostingAudience(env);
+  const audience = hostingAudience(env, request.url);
   if (!hasValidInterfaceOAuthConfiguration({
     issuerUrl: env.OIDC_ISSUER_URL,
     audience,
@@ -5784,8 +5802,8 @@ function bearerToken3(request) {
   const match = /^Bearer\s+(.+)$/iu.exec(request.headers.get("authorization") ?? "");
   return match?.[1]?.trim() || null;
 }
-function hostingAudience2(env) {
-  return interfaceAudience(env.APP_URL, "/api/v1");
+function hostingAudience2(env, requestUrl) {
+  return interfaceAudience(env.APP_URL, "/api/v1", requestUrl);
 }
 function anonymousContext2() {
   return {
@@ -5824,7 +5842,7 @@ async function resolveIdentity(ctx, interfaceScope) {
     return expired;
   const token = bearerToken3(request);
   if (token) {
-    const audience = hostingAudience2(env);
+    const audience = hostingAudience2(env, request.url);
     if (!hasValidInterfaceOAuthConfiguration({
       issuerUrl: env.OIDC_ISSUER_URL,
       audience,

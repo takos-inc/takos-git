@@ -76,8 +76,11 @@ function bearerToken(request: Request): string | null {
   return match?.[1]?.trim() || null;
 }
 
-function hostingAudience(env: RouteContext["env"]): string {
-  return interfaceAudience(env.APP_URL, "/api/v1");
+function hostingAudience(
+  env: RouteContext["env"],
+  requestUrl?: string,
+): string {
+  return interfaceAudience(env.APP_URL, "/api/v1", requestUrl);
 }
 
 /** The anonymous read-only context. */
@@ -146,7 +149,7 @@ export async function resolveIdentity(
   // 2. Interface OAuth bearer (automation; scope-capped).
   const token = bearerToken(request);
   if (token) {
-    const audience = hostingAudience(env);
+    const audience = hostingAudience(env, request.url);
     if (
       !hasValidInterfaceOAuthConfiguration({
         issuerUrl: env.OIDC_ISSUER_URL,

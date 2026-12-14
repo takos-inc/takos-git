@@ -496,6 +496,38 @@ describe("takos-git browser auth", () => {
       missing: ["OIDC_ISSUER_URL"],
     });
   });
+
+  test("output-backed OIDC derives canonical HTTPS origin from request when APP_URL and OIDC_REDIRECT_URI are omitted", async () => {
+    const edgeEnv: BrowserAuthEnv = {
+      ...ENV,
+      APP_URL: undefined,
+      OIDC_CLIENT_SECRET: undefined,
+    };
+    const session = await handleBrowserAuth(
+      new Request("https://git-edge.takoserver.app/api/auth/session"),
+      edgeEnv,
+    );
+    expect(session?.status).toBe(200);
+    expect(await session?.json()).toEqual({
+      authenticated: false,
+      configured: true,
+    });
+
+    const login = await handleBrowserAuth(
+      new Request("https://git-edge.takoserver.app/api/auth/login?return_to=/"),
+      edgeEnv,
+    );
+    expect(login?.status).toBe(302);
+    expect(
+      new URL(login!.headers.get("location")!).searchParams.get("redirect_uri"),
+    ).toBe("https://git-edge.takoserver.app/api/auth/callback");
+
+    const httpLogin = await handleBrowserAuth(
+      new Request("http://git-edge.takoserver.app/api/auth/login"),
+      edgeEnv,
+    );
+    expect(httpLogin?.status).toBe(503);
+  });
 });
 
 describe("Host-delivered registered callback", () => {
