@@ -26,6 +26,8 @@ const CONTAINER_ENTRYPOINT = ["/app/containers/runner/start.sh"];
 /** Env fields the job-runner DO reads. */
 export interface JobRunnerEnv {
   ACTIONS_RUN?: DurableObjectNamespace;
+  /** Edge Forms 2.0.0 `Container/2.0.0/` Fetcher binding (`bindings.services.ACTIONS_RUNNER`). */
+  ACTIONS_RUNNER?: { fetch(request: Request): Promise<Response> };
 }
 
 /** Local fallback when the Cloudflare Containers runtime is unavailable. */
@@ -110,16 +112,46 @@ export class ActionsJobRunner extends ContainerBase {
   async #runJob(dispatch: ActionsJobDispatch): Promise<void> {
     let result: ActionsJobResult;
     try {
-      if (!containerRuntimeAvailable) {
+      if (this.#jobEnv.ACTIONS_RUNNER) {
+        result = await this.#executeViaServiceBinding(
+          this.#jobEnv.ACTIONS_RUNNER,
+          dispatch,
+        );
+      } else if (containerRuntimeAvailable) {
+        result = await this.#executeInContainer(dispatch);
+      } else {
         // Name the deploy step that is missing: without it every job of every run
         // fails identically, and a bare "runtime unavailable" reads as a flake.
         throw new Error(CONTAINER_RUNTIME_MISSING_MESSAGE);
       }
-      result = await this.#executeInContainer(dispatch);
     } catch (error) {
       result = failureResult(dispatch, error);
     }
     await this.#reportToCoordinator(dispatch, result);
+  }
+
+  async #executeViaServiceBinding(
+    runner: { fetch(request: Request): Promise<Response> },
+    dispatch: ActionsJobDispatch,
+  ): Promise<ActionsJobResult> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), dispatch.timeoutMs);
+    try {
+      const response = await runner.fetch(
+        new Request(`http://runner.internal/runs/${encodeURIComponent(dispatch.jobId)}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(dispatch),
+          signal: controller.signal,
+        }),
+      );
+      if (!response.ok) {
+        throw new Error(`container step server returned ${response.status}`);
+      }
+      return (await response.json()) as ActionsJobResult;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async #executeInContainer(dispatch: ActionsJobDispatch): Promise<ActionsJobResult> {

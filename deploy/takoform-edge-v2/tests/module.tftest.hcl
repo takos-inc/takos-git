@@ -1,9 +1,4 @@
 mock_provider "edge" {
-  mock_resource "edge_module_worker" {
-    defaults = {
-      id = "uid-worker-git"
-    }
-  }
   mock_resource "edge_object_bucket" {
     defaults = {
       id = "uid-bucket-git"
@@ -14,7 +9,7 @@ mock_provider "edge" {
       id = "uid-db-git"
     }
   }
-  mock_resource "edge_at_least_once_queue" {
+  mock_resource "edge_queue" {
     defaults = {
       id = "uid-queue-git"
     }
@@ -34,36 +29,21 @@ mock_provider "edge" {
       id = "uid-container-git"
     }
   }
-  mock_resource "edge_worker_bundle" {
+  mock_resource "edge_worker" {
     defaults = {
-      id = "uid-bundle-git"
-    }
-  }
-  mock_resource "edge_worker_version" {
-    defaults = {
-      id = "uid-version-git"
-    }
-  }
-  mock_resource "edge_worker_deployment" {
-    defaults = {
-      id = "uid-deployment-git"
-    }
-  }
-  mock_resource "edge_worker_endpoint" {
-    defaults = {
-      id       = "uid-endpoint-git"
+      id       = "uid-worker-git"
       hostname = "takos-git.takoserver.app"
-      url      = "https://takos-git.takoserver.app"
+      url      = "https://takos-git.takoserver.app/"
     }
   }
-  mock_resource "edge_worker_custom_domain" {
+  mock_resource "edge_custom_domain" {
     defaults = {
       id       = "uid-domain-git"
       hostname = "git.acme.org"
       url      = "https://git.acme.org"
     }
   }
-  mock_resource "edge_worker_cron_trigger" {
+  mock_resource "edge_cron_trigger" {
     defaults = {
       id = "uid-cron-git"
     }
@@ -74,7 +54,7 @@ run "default_zero_config_pinned_artifact_plan" {
   command = plan
 
   assert {
-    condition     = startswith(edge_worker_bundle.worker.spec.artifact.url, "https://raw.githubusercontent.com/takos-inc/takos-git/") && can(regex("^[0-9a-f]{64}$", edge_worker_bundle.worker.spec.artifact.sha256))
+    condition     = startswith(edge_worker.worker.spec.code.manifest.url, "https://raw.githubusercontent.com/takos-inc/takos-git/") && can(regex("^[0-9a-f]{64}$", edge_worker.worker.spec.code.manifest.sha256))
     error_message = "Expected pinned immutable raw.githubusercontent.com worker manifest default and SHA-256."
   }
 
@@ -105,17 +85,12 @@ run "default_metadata_and_oidc_plan" {
   }
 
   assert {
-    condition     = contains(edge_worker_version.worker.spec.handlers, "fetch") && contains(edge_worker_version.worker.spec.handlers, "scheduled")
-    error_message = "Expected fetch and scheduled handlers."
+    condition     = contains(edge_worker.worker.spec.required_secrets, "APP_SESSION_SECRET") && contains(edge_worker.worker.spec.required_secrets, "WEBHOOK_SECRET_KEY")
+    error_message = "Expected APP_SESSION_SECRET and WEBHOOK_SECRET_KEY in required_secrets."
   }
 
   assert {
-    condition     = contains(edge_worker_version.worker.spec.required_sensitive_vars, "APP_SESSION_SECRET") && contains(edge_worker_version.worker.spec.required_sensitive_vars, "WEBHOOK_SECRET_KEY")
-    error_message = "Expected APP_SESSION_SECRET and WEBHOOK_SECRET_KEY in required_sensitive_vars."
-  }
-
-  assert {
-    condition     = length(edge_worker_cron_trigger.maintenance) == 1 && edge_worker_cron_trigger.maintenance[0].spec.cron == "* * * * *"
+    condition     = length(edge_cron_trigger.maintenance) == 1 && edge_cron_trigger.maintenance[0].spec.cron == "* * * * *"
     error_message = "Expected 1-minute maintenance cron trigger when metadata is enabled."
   }
 }
@@ -131,12 +106,12 @@ run "custom_domain_and_standalone_mcp" {
   }
 
   assert {
-    condition     = length(edge_worker_custom_domain.worker) == 1
+    condition     = length(edge_custom_domain.worker) == 1
     error_message = "Expected custom domain resource."
   }
 
   assert {
-    condition     = length(edge_sqlite_database.metadata) == 0 && length(edge_worker_cron_trigger.maintenance) == 0
+    condition     = length(edge_sqlite_database.metadata) == 0 && length(edge_cron_trigger.maintenance) == 0
     error_message = "Expected no SQLite database or maintenance cron trigger when enable_metadata is false."
   }
 
@@ -157,7 +132,7 @@ run "actions_stack_enabled" {
   }
 
   assert {
-    condition     = length(edge_object_bucket.actions) == 1 && length(edge_at_least_once_queue.workflows) == 1 && length(edge_queue_consumer.workflows) == 1
+    condition     = length(edge_object_bucket.actions) == 1 && length(edge_queue.workflows) == 1 && length(edge_queue_consumer.workflows) == 1
     error_message = "Expected Actions R2 bucket, workflow queue, and queue consumer."
   }
 
@@ -167,8 +142,8 @@ run "actions_stack_enabled" {
   }
 
   assert {
-    condition     = contains(edge_worker_version.worker.spec.handlers, "queue")
-    error_message = "Expected queue handler when Actions is enabled."
+    condition     = edge_container.actions_runner[0].spec.exposure == "private" && edge_container.actions_runner[0].spec.egress == "none"
+    error_message = "Expected private default-deny egress Actions runner container."
   }
 }
 
@@ -179,7 +154,7 @@ run "rejects_actions_without_runner_image" {
     enable_actions = true
   }
 
-  expect_failures = [edge_worker_version.worker]
+  expect_failures = [edge_worker.worker]
 }
 
 run "rejects_unpinned_actions_runner_image" {
@@ -201,5 +176,5 @@ run "rejects_oidc_without_capsule_or_workspace" {
     takosumi_accounts_client_id  = "client-git-01"
   }
 
-  expect_failures = [edge_worker_version.worker]
+  expect_failures = [edge_worker.worker]
 }

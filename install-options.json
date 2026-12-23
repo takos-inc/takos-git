@@ -8,12 +8,12 @@
   },
   "options": [
     {
-      "id": "takoform-edge-v1",
-      "title": "Takoform Edge v1",
-      "description": "Deploy the Pure-Edge OpenTofu module on any compatible Takoform Edge host.",
+      "id": "takoform-edge-v2",
+      "title": "Takoform Edge 2.0.0",
+      "description": "Deploy the Pure-Edge OpenTofu module on any compatible Takoform Edge 2.0.0 host.",
       "source": {
         "url": "https://github.com/takos-inc/takos-git.git",
-        "path": "deploy/takoform-edge-v1"
+        "path": "deploy/takoform-edge-v2"
       }
     },
     {

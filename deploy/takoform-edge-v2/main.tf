@@ -4,7 +4,7 @@ terraform {
   required_providers {
     edge = {
       source  = "registry.opentofu.org/takos-inc/edge"
-      version = ">= 1.1.0, < 2.0.0"
+      version = "~> 2.0"
     }
     random = {
       source  = "registry.opentofu.org/hashicorp/random"
@@ -45,8 +45,6 @@ locals {
   effective_actions_runner = local.has_actions_runner_var ? trimspace(var.actions_runner_secret) : (local.allocate_actions_runner ? random_bytes.actions_runner_secret[0].hex : "")
   effective_actions_key    = local.has_actions_secrets_var ? trimspace(var.actions_secrets_key) : (local.allocate_actions_secrets ? random_bytes.actions_secrets_key[0].hex : "")
 
-  worker_handlers = var.enable_actions ? ["fetch", "scheduled", "queue"] : (var.enable_metadata ? ["fetch", "scheduled"] : ["fetch"])
-
   canonical_app_url = var.app_url != "" ? var.app_url : (local.custom_domain != "" ? "https://${local.custom_domain}" : "")
 
   worker_vars = merge(
@@ -77,23 +75,6 @@ locals {
       ACTIONS_SECRETS_KEY   = local.effective_actions_key
     } : {},
   )
-
-  bindings_fingerprint = {
-    objects_bucket = "${var.project_name}-objects"
-    metadata_db    = var.enable_metadata ? "${var.project_name}-metadata" : null
-    actions        = var.enable_actions ? "${var.project_name}-actions:${local.runner_image}:${var.actions_runner_revision}" : null
-  }
-
-  worker_bundle_revision = substr(sha256(jsonencode(local.worker_artifact)), 0, 16)
-
-  worker_version_name = "${var.project_name}-ver-${substr(sha256(jsonencode({
-    bundle                 = local.worker_bundle_revision
-    handlers               = local.worker_handlers
-    vars                   = local.worker_vars
-    private_names          = local.worker_private_names
-    private_inputs_version = var.private_inputs_version
-    bindings               = local.bindings_fingerprint
-  })), 0, 16)}"
 }
 
 resource "random_bytes" "app_session_secret" {
@@ -116,34 +97,32 @@ resource "random_bytes" "actions_secrets_key" {
   length = 32
 }
 
-resource "edge_module_worker" "worker" {
-  name = var.project_name
-}
-
 resource "edge_object_bucket" "objects" {
   name = "${var.project_name}-objects"
+  spec = {}
 }
 
 resource "edge_sqlite_database" "metadata" {
   count = var.enable_metadata ? 1 : 0
   name  = "${var.project_name}-metadata"
+  spec  = {}
 }
 
 resource "edge_object_bucket" "actions" {
   count = var.enable_actions ? 1 : 0
   name  = "${var.project_name}-actions"
+  spec  = {}
 }
 
-resource "edge_at_least_once_queue" "workflows" {
+resource "edge_queue" "workflows" {
   count = var.enable_actions ? 1 : 0
   name  = "${var.project_name}-workflows"
   spec = {
-    delivery_delay_seconds    = 0
     message_retention_seconds = 345600
   }
 }
 
-resource "edge_at_least_once_queue" "workflows_dlq" {
+resource "edge_queue" "workflows_dlq" {
   count = var.enable_actions ? 1 : 0
   name  = "${var.project_name}-workflows-dlq"
   spec = {
@@ -155,7 +134,6 @@ resource "edge_actor_namespace" "actions_run" {
   count = var.enable_actions ? 1 : 0
   name  = "${var.project_name}-actions-run"
   spec = {
-    worker     = { resource_uid = edge_module_worker.worker.id }
     class_name = "ActionsRunCoordinator"
   }
 }
@@ -164,7 +142,6 @@ resource "edge_actor_namespace" "actions_job" {
   count = var.enable_actions ? 1 : 0
   name  = "${var.project_name}-actions-job"
   spec = {
-    worker     = { resource_uid = edge_module_worker.worker.id }
     class_name = "ActionsJobRunner"
   }
 }
@@ -173,105 +150,83 @@ resource "edge_container" "actions_runner" {
   count = var.enable_actions ? 1 : 0
   name  = "${var.project_name}-actions-runner"
   spec = {
-    image             = local.runner_image
-    http_port         = 8080
-    health_path       = "/healthz"
-    workload_revision = var.actions_runner_revision
-    environment = {
-      PORT             = "8080"
+    image     = local.runner_image
+    exposure  = "private"
+    port      = 8080
+    cpu       = 1
+    memory_mb = 2048
+    disk_mb   = 4096
+
+    health_check = {
+      path                    = "/healthz"
+      timeout_seconds         = 5
+      startup_timeout_seconds = 30
+    }
+
+    scaling = {
+      min_instances = 0
+      max_instances = 4
+    }
+
+    shutdown_grace_seconds = 30
+    egress                 = var.actions_runner_outbound_internet ? "internet" : "none"
+
+    env = {
       RUNNER_WORKSPACE = "/work"
     }
-    required_sensitive_vars = []
-    outbound_internet       = var.actions_runner_outbound_internet
   }
 }
 
-resource "edge_worker_bundle" "worker" {
-  name = "${var.project_name}-bundle-${local.worker_bundle_revision}"
-  spec = {
-    artifact = local.worker_artifact
-  }
-
-  lifecycle {
-    create_before_destroy = true
-  }
-}
-
-resource "edge_worker_version" "worker" {
-  name                      = local.worker_version_name
+resource "edge_worker" "worker" {
+  name                      = var.project_name
   private_inputs_wo         = length(local.worker_private_names) > 0 ? local.worker_private_inputs : null
   private_inputs_wo_version = length(local.worker_private_names) > 0 ? var.private_inputs_version : null
 
   spec = {
-    worker = {
-      resource_uid = edge_module_worker.worker.id
+    compatibility_date = "2026-04-01"
+
+    code = {
+      manifest = local.worker_artifact
     }
-    bundle = {
-      resource_uid = edge_worker_bundle.worker.id
+
+    vars             = local.worker_vars
+    required_secrets = local.worker_private_names
+
+    bindings = {
+      buckets = merge(
+        {
+          BUCKET = { resource_uid = edge_object_bucket.objects.id }
+        },
+        var.enable_actions ? {
+          R2_ACTIONS = { resource_uid = edge_object_bucket.actions[0].id }
+        } : {},
+      )
+
+      sqlite = var.enable_metadata ? merge(
+        {
+          DB = { resource_uid = edge_sqlite_database.metadata[0].id }
+        },
+        var.enable_actions ? {
+          ACTIONS_DB = { resource_uid = edge_sqlite_database.metadata[0].id }
+        } : {},
+      ) : null
+
+      queues = var.enable_actions ? {
+        WORKFLOW_QUEUE = { resource_uid = edge_queue.workflows[0].id }
+      } : null
+
+      actors = var.enable_actions ? {
+        ACTIONS_RUN = { resource_uid = edge_actor_namespace.actions_run[0].id }
+        ACTIONS_JOB = { resource_uid = edge_actor_namespace.actions_job[0].id }
+      } : null
+
+      services = var.enable_actions ? {
+        ACTIONS_RUNNER = { resource_uid = edge_container.actions_runner[0].id }
+      } : null
     }
-    handlers                = local.worker_handlers
-    vars_json               = jsonencode(local.worker_vars)
-    required_sensitive_vars = local.worker_private_names
-
-    bucket_bindings = concat(
-      [
-        {
-          name     = "BUCKET"
-          resource = { resource_uid = edge_object_bucket.objects.id }
-        },
-      ],
-      var.enable_actions ? [
-        {
-          name     = "R2_ACTIONS"
-          resource = { resource_uid = edge_object_bucket.actions[0].id }
-        },
-      ] : [],
-    )
-
-    sqlite_bindings = concat(
-      var.enable_metadata ? [
-        {
-          name     = "DB"
-          resource = { resource_uid = edge_sqlite_database.metadata[0].id }
-        },
-      ] : [],
-      var.enable_actions ? [
-        {
-          name     = "ACTIONS_DB"
-          resource = { resource_uid = edge_sqlite_database.metadata[0].id }
-        },
-      ] : [],
-    )
-
-    queue_producer_bindings = var.enable_actions ? [
-      {
-        name     = "WORKFLOW_QUEUE"
-        resource = { resource_uid = edge_at_least_once_queue.workflows[0].id }
-      },
-    ] : []
-
-    actor_bindings = var.enable_actions ? [
-      {
-        name     = "ACTIONS_RUN"
-        resource = { resource_uid = edge_actor_namespace.actions_run[0].id }
-      },
-      {
-        name     = "ACTIONS_JOB"
-        resource = { resource_uid = edge_actor_namespace.actions_job[0].id }
-      },
-    ] : []
-
-    container_bindings = var.enable_actions ? [
-      {
-        name     = "ACTIONS_RUNNER"
-        resource = { resource_uid = edge_container.actions_runner[0].id }
-      },
-    ] : []
   }
 
   lifecycle {
-    create_before_destroy = true
-
     precondition {
       condition     = !local.has_oidc || local.capsule_id != "" || local.workspace_id != ""
       error_message = "OIDC-authenticated installs require takosumi_capsule_id (or legacy takosumi_workspace_id) so browser and Interface OAuth claims match this installation."
@@ -289,71 +244,37 @@ resource "edge_worker_version" "worker" {
   }
 }
 
-resource "edge_worker_deployment" "worker" {
-  name = "${var.project_name}-deployment"
-  spec = {
-    worker = {
-      resource_uid = edge_module_worker.worker.id
-    }
-    versions = [
-      {
-        worker_version = {
-          resource_uid = edge_worker_version.worker.id
-        }
-        weight = 10000
-      },
-    ]
-  }
-}
-
-resource "edge_worker_endpoint" "worker" {
-  name = "${var.project_name}-endpoint"
-  spec = {
-    worker = {
-      resource_uid = edge_module_worker.worker.id
-    }
-  }
-
-  depends_on = [edge_worker_deployment.worker]
-}
-
-resource "edge_worker_custom_domain" "worker" {
+resource "edge_custom_domain" "worker" {
   count = local.custom_domain != "" ? 1 : 0
   name  = "${var.project_name}-domain"
   spec = {
-    worker   = { resource_uid = edge_module_worker.worker.id }
     hostname = local.custom_domain
+    target   = { resource_uid = edge_worker.worker.id }
   }
-
-  depends_on = [edge_worker_deployment.worker]
 }
 
-resource "edge_worker_cron_trigger" "maintenance" {
+resource "edge_cron_trigger" "maintenance" {
   count = var.enable_metadata ? 1 : 0
   name  = "${var.project_name}-maintenance"
   spec = {
     worker = {
-      resource_uid = edge_module_worker.worker.id
+      resource_uid = edge_worker.worker.id
     }
     cron = var.maintenance_cron
   }
-
-  depends_on = [edge_worker_deployment.worker]
 }
 
 resource "edge_queue_consumer" "workflows" {
   count = var.enable_actions ? 1 : 0
   name  = "${var.project_name}-workflows-consumer"
   spec = {
-    queue                     = { resource_uid = edge_at_least_once_queue.workflows[0].id }
-    worker                    = { resource_uid = edge_module_worker.worker.id }
+    queue                     = { resource_uid = edge_queue.workflows[0].id }
+    worker                    = { resource_uid = edge_worker.worker.id }
     max_batch_size            = 10
     max_batch_timeout_seconds = 5
     max_concurrency           = 4
     max_retries               = 5
     retry_delay_seconds       = 30
-    dead_letter_queue         = { resource_uid = edge_at_least_once_queue.workflows_dlq[0].id }
+    dead_letter_queue         = { resource_uid = edge_queue.workflows_dlq[0].id }
   }
-
-  depends_on = [edge_worker_deployment.worker]
 }

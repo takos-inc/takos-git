@@ -26892,14 +26892,35 @@ class ActionsJobRunner extends ContainerBase {
   async#runJob(dispatch) {
     let result;
     try {
-      if (!containerRuntimeAvailable) {
+      if (this.#jobEnv.ACTIONS_RUNNER) {
+        result = await this.#executeViaServiceBinding(this.#jobEnv.ACTIONS_RUNNER, dispatch);
+      } else if (containerRuntimeAvailable) {
+        result = await this.#executeInContainer(dispatch);
+      } else {
         throw new Error(CONTAINER_RUNTIME_MISSING_MESSAGE);
       }
-      result = await this.#executeInContainer(dispatch);
     } catch (error) {
       result = failureResult(dispatch, error);
     }
     await this.#reportToCoordinator(dispatch, result);
+  }
+  async#executeViaServiceBinding(runner, dispatch) {
+    const controller = new AbortController;
+    const timer = setTimeout(() => controller.abort(), dispatch.timeoutMs);
+    try {
+      const response = await runner.fetch(new Request(`http://runner.internal/runs/${encodeURIComponent(dispatch.jobId)}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(dispatch),
+        signal: controller.signal
+      }));
+      if (!response.ok) {
+        throw new Error(`container step server returned ${response.status}`);
+      }
+      return await response.json();
+    } finally {
+      clearTimeout(timer);
+    }
   }
   async#executeInContainer(dispatch) {
     const runtime = this;

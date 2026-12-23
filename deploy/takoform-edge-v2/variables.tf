@@ -11,7 +11,7 @@ variable "project_name" {
 }
 
 variable "app_url" {
-  description = "Optional canonical HTTPS origin (no trailing slash). Leave empty to derive launch_url from the WorkerEndpoint or custom_domain."
+  description = "Optional canonical HTTPS origin (no trailing slash). Leave empty to derive launch_url from the Edge Worker URL or custom_domain."
   type        = string
   default     = ""
   nullable    = false
@@ -23,7 +23,7 @@ variable "app_url" {
 }
 
 variable "custom_domain" {
-  description = "Optional custom hostname attached to the Worker via edge_worker_custom_domain."
+  description = "Optional custom hostname attached to the Worker via edge_custom_domain."
   type        = string
   default     = ""
   nullable    = false
@@ -35,9 +35,9 @@ variable "custom_domain" {
 }
 
 variable "worker_manifest_url" {
-  description = "Public HTTPS URL of the WorkerBundle/1.0.0 JSON manifest (direct HTTP 200, zero redirects, identity encoding)."
+  description = "Public HTTPS URL of the Worker/2.0.0 code JSON manifest (direct HTTP 200, zero redirects, identity encoding)."
   type        = string
-  default     = "https://raw.githubusercontent.com/takos-inc/takos-git/83e10da676fea5b0dbe23b0ddc804e2276c06b76/deploy/takoform-edge-v1/artifacts/worker-manifest.json"
+  default     = "https://raw.githubusercontent.com/takos-inc/takos-git/main/deploy/takoform-edge-v2/artifacts/worker-manifest.json"
   nullable    = false
 
   validation {
@@ -52,9 +52,9 @@ variable "worker_manifest_url" {
 }
 
 variable "worker_manifest_sha256" {
-  description = "Lowercase 64-hex SHA-256 digest of the WorkerBundle/1.0.0 JSON manifest bytes."
+  description = "Lowercase 64-hex SHA-256 digest of the Worker/2.0.0 code JSON manifest bytes."
   type        = string
-  default     = "c51a815995e5198398c9aa2c5cb5e5968e44605eeebbb96ae097ed5e71e87951"
+  default     = "f590a2b69892f32bc5e4e4b2f2dbebd36189d5d19d5302a12b995e31e78fea7f"
   nullable    = false
 
   validation {
@@ -203,13 +203,6 @@ variable "actions_runner_image" {
     condition     = trimspace(var.actions_runner_image) == "" || can(regex("^[^[:space:]@]+@sha256:[a-f0-9]{64}$", trimspace(var.actions_runner_image)))
     error_message = "actions_runner_image must be empty or an immutable OCI image reference pinned by sha256 digest."
   }
-}
-
-variable "actions_runner_revision" {
-  description = "Revision label bumped when rolling out a new Actions runner Container configuration."
-  type        = string
-  default     = "rev-1"
-  nullable    = false
 }
 
 variable "actions_runner_outbound_internet" {

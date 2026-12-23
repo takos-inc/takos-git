@@ -105,7 +105,7 @@ receive-pack success
 
 - **Run pinning**: Each run pins its commit in an isolated per-repo pin document (`git/v2/actions-pins/<repo>.json`, invisible to Smart HTTP) so concurrent force-pushes cannot mutate an in-flight build tree.
 - **Trust boundary**: `/internal/actions/*` authenticates via per-run HMAC tokens minted from `ACTIONS_RUNNER_SECRET`, dispatched before `/api/v1`, `/git/`, and `/mcp`, and fails closed when unconfigured.
-- **Current Cloudflare status**: Source code for the coordinator, job runner, and container image is complete. On Cloudflare direct deploys, execution requires shipping `@cloudflare/containers` in the Worker bundle and attaching the container image via a Wrangler `[[containers]]` step (not expressible in `cloudflare/cloudflare` `5.19.1`). On Takoform Edge v1 (`deploy/takoform-edge-v1/`), `enable_actions = true` declares the full queue, actor, bucket, and `edge_container` topology. Egress and CPU/memory limits are enforced by the container platform (`default-deny` egress recommended).
+- **Current Cloudflare status**: Source code for the coordinator, job runner, and container image is complete. On Cloudflare direct deploys, execution requires shipping `@cloudflare/containers` in the Worker bundle and attaching the container image via a Wrangler `[[containers]]` step (not expressible in `cloudflare/cloudflare` `5.19.1`). On Takoform Edge 2.0.0 (`deploy/takoform-edge-v2/`), `enable_actions = true` declares the full queue, actor, bucket, and private `edge_container` (`Container/2.0.0/`, bound via `bindings.services.ACTIONS_RUNNER`) topology. Egress and CPU/memory limits are enforced by the container platform (`egress = "none"` by default).
 
 ## Product Scope and Non-Goals
 
