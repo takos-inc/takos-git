@@ -138,6 +138,8 @@ export interface Env {
   ACTIONS_RUN?: DurableObjectNamespace;
   /** Per-job Container Durable Object namespace (Phase 5b). */
   ACTIONS_JOB?: DurableObjectNamespace;
+  /** Edge Forms 2.0.0 Container Fetcher service binding (`Container/2.0.0/`). */
+  ACTIONS_RUNNER?: { fetch(request: Request): Promise<Response> };
 }
 
 // Tightened from the inline console's `script-src 'unsafe-inline'`: Vite emits

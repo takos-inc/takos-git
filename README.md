@@ -91,17 +91,17 @@ wrangler d1 create takos-git-metadata
 wrangler deploy
 ```
 
-### 4. Takoform Edge v1 / Takosumi (Pure-Edge)
+### 4. Takoform Edge 2.0.0 / Takosumi (Pure-Edge)
 
-Deploy with zero containers on any Takoform Edge Forms `1.0.0` host (including Takoserver) via [`deploy/takoform-edge-v1/`](deploy/takoform-edge-v1/README.md). The module defaults to the immutable pinned `WorkerBundle/1.0.0` manifest committed in this repository:
+Deploy with zero containers on any Takoform Edge Forms `2.0.0` host (including Takoserver) via [`deploy/takoform-edge-v2/`](deploy/takoform-edge-v2/README.md). The module defaults to the immutable pinned `Worker/2.0.0` manifest committed in this repository:
 
 ```sh
 export TAKOFORM_ENDPOINT="https://api.takoserver.com"
 export TAKOFORM_TOKEN="<bearer-token>"
 export TAKOFORM_ALLOWANCE_ID="<allowance-id>"
 
-tofu -chdir=deploy/takoform-edge-v1 init
-tofu -chdir=deploy/takoform-edge-v1 apply \
+tofu -chdir=deploy/takoform-edge-v2 init
+tofu -chdir=deploy/takoform-edge-v2 apply \
   -var takosumi_capsule_id="<capsule-id>" \
   -var takosumi_accounts_issuer_url="https://accounts.example.com" \
   -var takosumi_accounts_client_id="<oidc-client-id>"

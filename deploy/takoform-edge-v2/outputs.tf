@@ -1,36 +1,36 @@
 output "launch_url" {
   description = "Canonical public HTTPS origin for Takos Git."
-  value       = local.canonical_app_url != "" ? local.canonical_app_url : edge_worker_endpoint.worker.url
+  value       = local.canonical_app_url != "" ? local.canonical_app_url : trimsuffix(edge_worker.worker.url, "/")
 }
 
 output "endpoint_url" {
-  description = "Assigned Edge WorkerEndpoint URL."
-  value       = edge_worker_endpoint.worker.url
+  description = "Assigned Edge Worker URL."
+  value       = edge_worker.worker.url
 }
 
 output "custom_domain_url" {
   description = "Custom domain URL when custom_domain is set, otherwise null."
-  value       = try(edge_worker_custom_domain.worker[0].url, null)
+  value       = try(edge_custom_domain.worker[0].url, null)
 }
 
 output "api_url" {
   description = "Git Smart HTTP base URL (/git/<repo>.git)."
-  value       = "${local.canonical_app_url != "" ? local.canonical_app_url : edge_worker_endpoint.worker.url}/git"
+  value       = "${local.canonical_app_url != "" ? local.canonical_app_url : trimsuffix(edge_worker.worker.url, "/")}/git"
 }
 
 output "hosting_api_url" {
   description = "Collaborative Git hosting REST API base URL (/api/v1)."
-  value       = "${local.canonical_app_url != "" ? local.canonical_app_url : edge_worker_endpoint.worker.url}/api/v1"
+  value       = "${local.canonical_app_url != "" ? local.canonical_app_url : trimsuffix(edge_worker.worker.url, "/")}/api/v1"
 }
 
 output "mcp_url" {
   description = "Streamable HTTP MCP endpoint (/mcp)."
-  value       = "${local.canonical_app_url != "" ? local.canonical_app_url : edge_worker_endpoint.worker.url}/mcp"
+  value       = "${local.canonical_app_url != "" ? local.canonical_app_url : trimsuffix(edge_worker.worker.url, "/")}/mcp"
 }
 
 output "worker_name" {
-  description = "Logical name of the Edge ModuleWorker."
-  value       = edge_module_worker.worker.name
+  description = "Logical name of the Edge Worker."
+  value       = edge_worker.worker.name
 }
 
 output "object_bucket_name" {
