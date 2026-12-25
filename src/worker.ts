@@ -157,9 +157,11 @@ function withAppSecurityHeaders(response: Response, pathname: string): Response 
   headers.set("x-content-type-options", "nosniff");
   headers.set("x-frame-options", "DENY");
   headers.set("referrer-policy", "no-referrer");
-  if (/^\/assets\//u.test(pathname)) {
-    // Vite hashes these filenames — safe to cache forever.
+  if (response.ok && /^\/assets\//u.test(pathname)) {
+    // Vite hashes these filenames — safe to cache forever only on success.
     headers.set("cache-control", "public, max-age=31536000, immutable");
+  } else if (response.status >= 400) {
+    headers.set("cache-control", "no-store");
   } else if (!headers.has("cache-control")) {
     headers.set("cache-control", "no-cache");
   }

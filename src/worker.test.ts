@@ -495,6 +495,20 @@ describe("takos-git SPA asset serving + CSP", () => {
     expect(res.headers.get("cache-control") ?? "").not.toContain("immutable");
   });
 
+  test("does not cache missing hashed assets immutably", async () => {
+    const { env } = await setup();
+    const missingAssets: AssetFetcher = {
+      fetch: async () => new Response("Not found", { status: 404 }),
+    };
+    const res = await worker.fetch(req("GET", "/assets/missing-ab12cd34.js"), {
+      ...env,
+      ASSETS: missingAssets,
+    });
+    expect(res.status).toBe(404);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+  });
+
   test("without an ASSETS binding, unmatched GETs are 404 (unchanged)", async () => {
     const { env } = await setup();
     const res = await worker.fetch(req("GET", "/acme/web/pulls/3"), env);
