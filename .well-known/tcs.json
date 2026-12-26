@@ -2,7 +2,7 @@
   "schemaVersion": "tcs.repo/v1",
   "id": "takos-git",
   "modulePath": "deploy/takoform-edge-v2",
-  "kind": "storage",
+  "kind": "worker",
   "surface": "service",
   "provider": "edge",
   "category": "developer",

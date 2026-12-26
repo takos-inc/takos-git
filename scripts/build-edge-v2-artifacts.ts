@@ -14,9 +14,20 @@ const ARTIFACTS_DIR = join(ROOT, "deploy", "takoform-edge-v2", "artifacts");
 const TARGET_WORKER = join(ARTIFACTS_DIR, "worker.js");
 const TARGET_MANIFEST = join(ARTIFACTS_DIR, "worker-manifest.json");
 
-const DEFAULT_BASE_URL =
-  process.env.EDGE_V2_ARTIFACT_BASE_URL?.replace(/\/+$/u, "") ||
-  "https://raw.githubusercontent.com/takos-inc/takos-git/main/deploy/takoform-edge-v2/artifacts";
+const DEFAULT_BASE_URL = process.env.EDGE_V2_ARTIFACT_BASE_URL?.replace(
+  /\/+$/u,
+  "",
+);
+if (
+  !DEFAULT_BASE_URL ||
+  !/^https:\/\/raw\.githubusercontent\.com\/takos-inc\/takos-git\/[0-9a-f]{40}\/deploy\/takoform-edge-v2\/artifacts$/u.test(
+    DEFAULT_BASE_URL,
+  )
+) {
+  throw new Error(
+    "EDGE_V2_ARTIFACT_BASE_URL must pin the immutable raw GitHub artifact directory to a 40-character source commit SHA",
+  );
+}
 
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 

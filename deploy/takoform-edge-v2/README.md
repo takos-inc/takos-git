@@ -15,8 +15,11 @@ OpenTofu module deploying Takos Git on any compatible Takoform Edge Forms `2.0.0
 
 ```sh
 bun run build
-bun scripts/build-edge-v2-artifacts.ts
+EDGE_V2_ARTIFACT_BASE_URL=https://raw.githubusercontent.com/takos-inc/takos-git/<artifact-commit>/deploy/takoform-edge-v2/artifacts \\
+  bun scripts/build-edge-v2-artifacts.ts
 ```
+
+The script accepts only a 40-character source commit SHA in the artifact URL. Commit the generated worker bytes first, then regenerate the manifest with that commit SHA. Commit the manifest, and point `worker_manifest_url` at the immutable raw URL for that manifest commit while updating `worker_manifest_sha256` to its exact bytes. Do not use `main` or `HEAD` for either URL.
 
 ## Usage
 

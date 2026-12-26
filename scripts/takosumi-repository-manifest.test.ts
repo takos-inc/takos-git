@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
 const root = new URL("../", import.meta.url);
@@ -22,6 +23,12 @@ const moduleSources: Record<string, string> = {
 const edgeOutputsSource = await readFile(
   new URL("deploy/takoform-edge-v2/outputs.tf", root),
   "utf8",
+);
+const edgeWorkerManifestBytes = await readFile(
+  new URL("deploy/takoform-edge-v2/artifacts/worker-manifest.json", root),
+);
+const edgeWorkerBytes = await readFile(
+  new URL("deploy/takoform-edge-v2/artifacts/worker.js", root),
 );
 const tcs = JSON.parse(
   await readFile(new URL(".well-known/tcs.json", root), "utf8"),
@@ -280,11 +287,28 @@ test("Pure-Edge module declares v2.6 OIDC, ordinary outputs, pinned manifest SHA
     new URL("deploy/takoform-edge-v2/artifacts/worker-manifest.json", root),
   );
   const manifestSha256 = createHash("sha256").update(manifestBytes).digest("hex");
+  const workerManifest = JSON.parse(edgeWorkerManifestBytes.toString("utf8")) as {
+    files: Array<{ path: string; url: string; sha256: string; moduleType: string }>;
+  };
+  expect(workerManifest.files).toEqual([
+    expect.objectContaining({
+      path: "worker.js",
+      sha256: createHash("sha256").update(edgeWorkerBytes).digest("hex"),
+      moduleType: "esm",
+      url: expect.stringMatching(
+        /^https:\/\/raw\.githubusercontent\.com\/takos-inc\/takos-git\/[0-9a-f]{40}\/deploy\/takoform-edge-v2\/artifacts\/worker\.js$/u,
+      ),
+    }),
+  ]);
   expect(moduleSources["deploy/takoform-edge-v2"]).toContain(
     `default     = "${manifestSha256}"`,
   );
+  expect(moduleSources["deploy/takoform-edge-v2"]).toMatch(
+    /default\s+=\s+"https:\/\/raw\.githubusercontent\.com\/takos-inc\/takos-git\/[0-9a-f]{40}\/deploy\/takoform-edge-v2\/artifacts\/worker-manifest\.json"/u,
+  );
   expect(tcs.schemaVersion).toBe("tcs.repo/v1");
   expect(tcs.id).toBe("takos-git");
+  expect(tcs.kind).toBe("worker");
   expect(tcs.modulePath).toBe("deploy/takoform-edge-v2");
   expect(tcs.provider).toBe("edge");
   expect(await Bun.file(new URL(tcs.iconUrl, root)).exists()).toBe(true);
