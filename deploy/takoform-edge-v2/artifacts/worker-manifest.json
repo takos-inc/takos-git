@@ -4,7 +4,7 @@
     {
       "path": "worker.js",
       "url": "https://raw.githubusercontent.com/takos-inc/takos-git/main/deploy/takoform-edge-v2/artifacts/worker.js",
-      "sha256": "ef8c1d6b96499c051da13baef6233dd3009907bed8cfb54c30afcc50c125ea49",
+      "sha256": "26031c1800fda4350f11e13eb2d864d1adae16af0af99d96f418648e6e380c50",
       "moduleType": "esm"
     }
   ]

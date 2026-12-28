@@ -47,3 +47,47 @@ declare const Bun: {
   write(path: string, data: string | Uint8Array | ArrayBuffer | Blob): Promise<number>;
   readonly env: Record<string, string | undefined>;
 };
+
+declare const process: {
+  kill(pid: number, signal?: string | number): true;
+  exit(code?: number): never;
+};
+
+declare module "node:child_process" {
+  interface ChildProcessReadable {
+    on(event: "data", listener: (chunk: Uint8Array) => void): this;
+    on(event: "end", listener: () => void): this;
+    on(event: "error", listener: (error: Error) => void): this;
+  }
+  export interface ChildProcess {
+    readonly pid?: number;
+    readonly stdout: ChildProcessReadable | null;
+    readonly stderr: ChildProcessReadable | null;
+    kill(signal?: string | number): boolean;
+    on(event: "exit", listener: (code: number | null, signal: string | null) => void): this;
+    on(event: "error", listener: (error: Error) => void): this;
+  }
+  export function spawn(
+    command: string,
+    args: readonly string[],
+    options: {
+      cwd?: string;
+      env?: Record<string, string | undefined>;
+      stdio?: Array<"pipe" | "inherit" | "ignore">;
+      detached?: boolean;
+    },
+  ): ChildProcess;
+}
+
+declare module "node:fs/promises" {
+  export interface FileStats {
+    isFile(): boolean;
+    isDirectory(): boolean;
+    isSymbolicLink(): boolean;
+  }
+  export function mkdir(path: string, options?: { recursive?: boolean; mode?: number }): Promise<string | undefined>;
+  export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>;
+  export function realpath(path: string): Promise<string>;
+  export function lstat(path: string): Promise<FileStats>;
+  export function stat(path: string): Promise<FileStats>;
+}

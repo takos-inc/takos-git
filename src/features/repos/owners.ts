@@ -81,8 +81,9 @@ export async function resolveOwner(
 /**
  * Ensure a `user` owner backed by `principal` exists for `login`. Idempotent:
  * returns the existing row when it already belongs to this principal, claims the
- * login when it is free, and throws {@link OwnerConflictError} when it belongs to
- * someone else or an org.
+ * login when it is free AND the principal does not already own another `user`
+ * login, and throws {@link OwnerConflictError} when it belongs to someone else,
+ * belongs to an org, or the principal already holds a different user login.
  */
 export async function ensureUserOwner(
   db: DbClient,
@@ -97,14 +98,32 @@ export async function ensureUserOwner(
     }
     throw new OwnerConflictError(login);
   }
+  const existingForPrincipal = await db.queryOne<{ id: string }>(
+    `SELECT id FROM owners WHERE principal_id = ? AND type = 'user' LIMIT 1`,
+    [principal.id],
+  );
+  if (existingForPrincipal) {
+    throw new OwnerConflictError(login);
+  }
   const now = db.now();
   try {
-    await db.run(
+    const result = await db.run(
       `INSERT INTO owners (id, login, type, principal_id, display_name, created_at, updated_at)
-       VALUES (?, ?, 'user', ?, ?, ?, ?)`,
-      [db.id(), login, principal.id, principal.displayName ?? null, now, now],
+       SELECT ?, ?, 'user', ?, ?, ?, ?
+        WHERE NOT EXISTS (
+          SELECT 1 FROM owners WHERE principal_id = ? AND type = 'user'
+        )`,
+      [db.id(), login, principal.id, principal.displayName ?? null, now, now, principal.id],
     );
-  } catch {
+    if (Number(result.meta.changes ?? 0) !== 1) {
+      const raced = await resolveOwner(db, login);
+      if (raced && raced.type === "user" && raced.principalId === principal.id) {
+        return raced;
+      }
+      throw new OwnerConflictError(login);
+    }
+  } catch (error) {
+    if (error instanceof OwnerConflictError) throw error;
     // Lost a race on the unique(login) index — re-read the winner.
     const raced = await resolveOwner(db, login);
     if (raced && raced.type === "user" && raced.principalId === principal.id) {
@@ -113,7 +132,9 @@ export async function ensureUserOwner(
     throw new OwnerConflictError(login);
   }
   const created = await resolveOwner(db, login);
-  if (!created) throw new OwnerConflictError(login);
+  if (!created || created.type !== "user" || created.principalId !== principal.id) {
+    throw new OwnerConflictError(login);
+  }
   return created;
 }
 
@@ -169,12 +190,29 @@ export async function ensureOwnerForNamespace(
   if (existing) return existing;
   const now = db.now();
   try {
-    await db.run(
-      `INSERT INTO owners (id, login, type, principal_id, created_at, updated_at)
-       VALUES (?, ?, 'user', ?, ?, ?)`,
-      [db.id(), login, principalId, now, now],
-    );
-  } catch {
+    if (principalId !== null) {
+      const result = await db.run(
+        `INSERT INTO owners (id, login, type, principal_id, created_at, updated_at)
+         SELECT ?, ?, 'user', ?, ?, ?
+          WHERE NOT EXISTS (
+            SELECT 1 FROM owners WHERE principal_id = ? AND type = 'user'
+          )`,
+        [db.id(), login, principalId, now, now, principalId],
+      );
+      if (Number(result.meta.changes ?? 0) !== 1) {
+        const raced = await resolveOwner(db, login);
+        if (raced) return raced;
+        throw new OwnerConflictError(login);
+      }
+    } else {
+      await db.run(
+        `INSERT INTO owners (id, login, type, principal_id, created_at, updated_at)
+         VALUES (?, ?, 'user', NULL, ?, ?)`,
+        [db.id(), login, now, now],
+      );
+    }
+  } catch (error) {
+    if (error instanceof OwnerConflictError) throw error;
     const raced = await resolveOwner(db, login);
     if (raced) return raced;
     throw new OwnerConflictError(login);

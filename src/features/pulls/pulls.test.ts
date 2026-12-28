@@ -502,12 +502,32 @@ describe("pulls: branch protection at merge", () => {
     expect(blocked.status).toBe(403);
     expect(((await blocked.json()) as { error: { code: string } }).error.code).toBe("review_required");
 
-    // carol approves; now alice (owner => maintainer+) may merge.
+    // carol is only a public reader: her advisory approval must NOT satisfy required_reviews.
     await dispatch(
       fx.reg,
       jsonRequest("POST", "/api/v1/repos/alice/web/pulls/1/reviews", { commitSha: await featureHead(fx), state: "approved" }, "taksrv_carol_w"),
       fx.handle.env,
     );
+    const stillBlocked = await dispatch(
+      fx.reg,
+      jsonRequest("POST", "/api/v1/repos/alice/web/pulls/1/merge", { merge_method: "merge" }, "taksrv_alice_w"),
+      fx.handle.env,
+    );
+    expect(stillBlocked.status).toBe(403);
+    expect(((await stillBlocked.json()) as { error: { code: string } }).error.code).toBe("review_required");
+
+    // Grant carol writer role; now her approval satisfies required_reviews.
+    const grant = await dispatch(
+      fx.reg,
+      jsonRequest(
+        "PUT",
+        "/api/v1/repos/alice/web/collaborators/sub-carol",
+        { role: "writer", bindingId: "binding_sub-carol" },
+        "taksrv_alice_a",
+      ),
+      fx.handle.env,
+    );
+    expect(grant.status).toBe(200);
     const ok = await dispatch(
       fx.reg,
       jsonRequest("POST", "/api/v1/repos/alice/web/pulls/1/merge", { merge_method: "merge" }, "taksrv_alice_w"),
@@ -517,9 +537,20 @@ describe("pulls: branch protection at merge", () => {
     expect(((await ok.json()) as { merge_commit: string }).merge_commit).toBe(c1);
   });
 
-  test("a changes_requested review blocks the merge", async () => {
-    const fx = await setupRepo();
+  test("a changes_requested review blocks the merge only for writer+ reviewers", async () => {
+    const fx = await setupRepo({ bobWriter: true });
     await pushFeatureAhead(fx);
+    const grantCarol = await dispatch(
+      fx.reg,
+      jsonRequest(
+        "PUT",
+        "/api/v1/repos/alice/web/collaborators/sub-carol",
+        { role: "writer", bindingId: "binding_sub-carol" },
+        "taksrv_alice_a",
+      ),
+      fx.handle.env,
+    );
+    expect(grantCarol.status).toBe(200);
     const repoId = (await fx.handle.db.queryOne<{ id: string }>(
       `SELECT id FROM repositories WHERE storage_key = 'alice/web'`,
     ))!.id;
@@ -550,6 +581,61 @@ describe("pulls: branch protection at merge", () => {
       fx.handle.env,
     );
     expect(blocked.status).toBe(403);
+    expect(((await blocked.json()) as { error: { code: string } }).error.code).toBe("changes_requested");
+
+    // Demoting bob to reader removes his veto; the merge now succeeds.
+    await dispatch(
+      fx.reg,
+      jsonRequest(
+        "PUT",
+        "/api/v1/repos/alice/web/collaborators/sub-bob",
+        { role: "reader", bindingId: "binding_sub-bob" },
+        "taksrv_alice_a",
+      ),
+      fx.handle.env,
+    );
+    const unblocked = await dispatch(
+      fx.reg,
+      jsonRequest("POST", "/api/v1/repos/alice/web/pulls/1/merge", { merge_method: "merge" }, "taksrv_alice_w"),
+      fx.handle.env,
+    );
+    expect(unblocked.status).toBe(200);
+  });
+
+  test("revoked collaborator approval no longer satisfies required_reviews", async () => {
+    const fx = await setupRepo({ bobWriter: true });
+    await pushFeatureAhead(fx);
+    const repoId = (await fx.handle.db.queryOne<{ id: string }>(
+      `SELECT id FROM repositories WHERE storage_key = 'alice/web'`,
+    ))!.id;
+    const now = fx.handle.db.now();
+    await fx.handle.db.run(
+      `INSERT INTO branch_protection_rules (id, repo_id, pattern, required_reviews, enforce_admins, created_at, updated_at)
+       VALUES (?, ?, 'main', 1, 1, ?, ?)`,
+      [fx.handle.db.id(), repoId, now, now],
+    );
+    await dispatch(
+      fx.reg,
+      jsonRequest("POST", "/api/v1/repos/alice/web/pulls", { title: "PR", head: "feature", base: "main" }, "taksrv_alice_w"),
+      fx.handle.env,
+    );
+    await dispatch(
+      fx.reg,
+      jsonRequest("POST", "/api/v1/repos/alice/web/pulls/1/reviews", { commitSha: await featureHead(fx), state: "approved" }, "taksrv_bob_w"),
+      fx.handle.env,
+    );
+    // Revoke bob's collaborator access before merge.
+    await fx.handle.db.run(
+      `DELETE FROM repo_collaborators WHERE repo_id = ? AND principal_id = (SELECT id FROM principals WHERE subject = 'sub-bob')`,
+      [repoId],
+    );
+    const blocked = await dispatch(
+      fx.reg,
+      jsonRequest("POST", "/api/v1/repos/alice/web/pulls/1/merge", { merge_method: "merge" }, "taksrv_alice_w"),
+      fx.handle.env,
+    );
+    expect(blocked.status).toBe(403);
+    expect(((await blocked.json()) as { error: { code: string } }).error.code).toBe("review_required");
   });
 
   test("required status check must succeed before merge", async () => {
@@ -597,6 +683,16 @@ describe("pulls: branch protection at merge", () => {
   test("dismiss_stale_reviews requires approval of the current head", async () => {
     const fx = await setupRepo();
     const c1 = await pushFeatureAhead(fx);
+    await dispatch(
+      fx.reg,
+      jsonRequest(
+        "PUT",
+        "/api/v1/repos/alice/web/collaborators/sub-carol",
+        { role: "writer", bindingId: "binding_sub-carol" },
+        "taksrv_alice_a",
+      ),
+      fx.handle.env,
+    );
     const repoId = (await fx.handle.db.queryOne<{ id: string }>(
       `SELECT id FROM repositories WHERE storage_key = 'alice/web'`,
     ))!.id;
@@ -743,6 +839,8 @@ describe("pulls: branch protection at merge", () => {
       ((await blocked.json()) as { error: { code: string } }).error.code,
     ).toBe("code_owner_review_required");
 
+    // carol is still only a public reader: even though she matches @sub-carol,
+    // she lacks write access on the repository so CODEOWNERS must reject.
     await dispatch(
       fx.reg,
       jsonRequest(
@@ -750,6 +848,32 @@ describe("pulls: branch protection at merge", () => {
         "/api/v1/repos/alice/web/pulls/1/reviews",
         { commitSha: await featureHead(fx), state: "approved" },
         "taksrv_carol_w",
+      ),
+      fx.handle.env,
+    );
+    const readerBlocked = await dispatch(
+      fx.reg,
+      jsonRequest(
+        "POST",
+        "/api/v1/repos/alice/web/pulls/1/merge",
+        { merge_method: "merge" },
+        "taksrv_alice_w",
+      ),
+      fx.handle.env,
+    );
+    expect(readerBlocked.status).toBe(403);
+    expect(
+      ((await readerBlocked.json()) as { error: { code: string } }).error.code,
+    ).toBe("code_owner_review_required");
+
+    // Once carol holds writer role on the repository, her approval satisfies CODEOWNERS.
+    await dispatch(
+      fx.reg,
+      jsonRequest(
+        "PUT",
+        "/api/v1/repos/alice/web/collaborators/sub-carol",
+        { role: "writer", bindingId: "binding_sub-carol" },
+        "taksrv_alice_a",
       ),
       fx.handle.env,
     );
@@ -764,6 +888,161 @@ describe("pulls: branch protection at merge", () => {
       fx.handle.env,
     );
     expect(merged.status).toBe(200);
+  });
+
+  test("require_code_owner ignores teams without writer+ access to the repository", async () => {
+    const fx = await setupRepo({ bobWriter: true });
+    const objects = repositoryObjectStore(fx.handle.env.BUCKET as ObjectStoreBinding, fx.repo);
+    const base = await addCommit(
+      objects,
+      fx.c0,
+      [{ path: ".github/CODEOWNERS", content: "*.ts @acme/sec\n" }],
+      "owners\n",
+    );
+    await setBranch(fx.handle.env.BUCKET as ObjectStoreBinding, fx.repo, "main", base);
+    const head = await addCommit(objects, base, [{ path: "src/app.ts", content: "export {};\n" }], "code\n");
+    await setBranch(fx.handle.env.BUCKET as ObjectStoreBinding, fx.repo, "feature", head);
+    const repoId = (await fx.handle.db.queryOne<{ id: string }>(
+      `SELECT id FROM repositories WHERE storage_key = 'alice/web'`,
+    ))!.id;
+    const bobId = (await fx.handle.db.queryOne<{ id: string }>(
+      `SELECT id FROM principals WHERE subject = 'sub-bob'`,
+    ))!.id;
+    const now = fx.handle.db.now();
+    // Create org acme + team sec with bob as member, but NO team_repo_access on alice/web.
+    const orgId = fx.handle.db.id();
+    const teamId = fx.handle.db.id();
+    await fx.handle.db.batch([
+      {
+        sql: `INSERT INTO owners (id, login, type, principal_id, created_at, updated_at) VALUES (?, 'acme', 'org', NULL, ?, ?)`,
+        params: [orgId, now, now],
+      },
+      {
+        sql: `INSERT INTO teams (id, owner_id, slug, name, created_at, updated_at) VALUES (?, ?, 'sec', 'Security', ?, ?)`,
+        params: [teamId, orgId, now, now],
+      },
+      {
+        sql: `INSERT INTO team_members (team_id, principal_id, role, created_at) VALUES (?, ?, 'member', ?)`,
+        params: [teamId, bobId, now],
+      },
+      {
+        sql: `INSERT INTO branch_protection_rules (id, repo_id, pattern, require_code_owner, enforce_admins, created_at, updated_at)
+              VALUES (?, ?, 'main', 1, 1, ?, ?)`,
+        params: [fx.handle.db.id(), repoId, now, now],
+      },
+    ]);
+    await dispatch(
+      fx.reg,
+      jsonRequest("POST", "/api/v1/repos/alice/web/pulls", { title: "PR", head: "feature", base: "main" }, "taksrv_alice_w"),
+      fx.handle.env,
+    );
+    await dispatch(
+      fx.reg,
+      jsonRequest("POST", "/api/v1/repos/alice/web/pulls/1/reviews", { commitSha: await featureHead(fx), state: "approved" }, "taksrv_bob_w"),
+      fx.handle.env,
+    );
+    const blocked = await dispatch(
+      fx.reg,
+      jsonRequest("POST", "/api/v1/repos/alice/web/pulls/1/merge", { merge_method: "merge" }, "taksrv_alice_w"),
+      fx.handle.env,
+    );
+    expect(blocked.status).toBe(403);
+    expect(((await blocked.json()) as { error: { code: string } }).error.code).toBe("code_owner_review_required");
+
+    // Grant @acme/sec writer access on alice/web; now bob's approval satisfies CODEOWNERS.
+    await fx.handle.db.run(
+      `INSERT INTO team_repo_access (team_id, repo_id, role, created_at) VALUES (?, ?, 'writer', ?)`,
+      [teamId, repoId, now],
+    );
+    const ok = await dispatch(
+      fx.reg,
+      jsonRequest("POST", "/api/v1/repos/alice/web/pulls/1/merge", { merge_method: "merge" }, "taksrv_alice_w"),
+      fx.handle.env,
+    );
+    expect(ok.status).toBe(200);
+  });
+
+  test("resolve rejects clean PRs, non-conflict paths, and protected branches enforcing review/code-owner/status rules", async () => {
+    const fx = await setupRepo({ bobWriter: true });
+    const objects = repositoryObjectStore(fx.handle.env.BUCKET as ObjectStoreBinding, fx.repo);
+    const cleanHead = await pushFeatureAhead(fx, "feature.txt");
+    await dispatch(
+      fx.reg,
+      jsonRequest("POST", "/api/v1/repos/alice/web/pulls", { title: "Clean PR", head: "feature", base: "main" }, "taksrv_alice_w"),
+      fx.handle.env,
+    );
+
+    // 1) Clean PR (zero conflicts) must reject /resolve attempting arbitrary writes.
+    const cleanResolve = await dispatch(
+      fx.reg,
+      jsonRequest(
+        "POST",
+        "/api/v1/repos/alice/web/pulls/1/resolve",
+        { resolutions: [{ path: ".github/CODEOWNERS", content: "* @attacker\n" }] },
+        "taksrv_alice_w",
+      ),
+      fx.handle.env,
+    );
+    expect(cleanResolve.status).toBe(409);
+    expect(((await cleanResolve.json()) as { error: { code: string } }).error.code).toBe("no_conflicts");
+    const refsAfterClean = await readRepoRefs(fx.handle.env.BUCKET as ObjectStoreBinding, fx.repo);
+    expect(refsAfterClean.refs.find((r) => r.name === "refs/heads/main")?.sha).toBe(fx.c0);
+    expect(cleanHead).toBeTruthy();
+
+    // 2) Conflicting PR rejects extra non-conflict paths in resolutions.
+    const mainEdit = await addCommit(objects, fx.c0, [{ path: "README.md", content: "# main\n" }], "main edit\n");
+    await setBranch(fx.handle.env.BUCKET as ObjectStoreBinding, fx.repo, "main", mainEdit);
+    const featEdit = await addCommit(objects, fx.c0, [{ path: "README.md", content: "# feat\n" }], "feat edit\n");
+    await setBranch(fx.handle.env.BUCKET as ObjectStoreBinding, fx.repo, "feature", featEdit);
+
+    const smuggled = await dispatch(
+      fx.reg,
+      jsonRequest(
+        "POST",
+        "/api/v1/repos/alice/web/pulls/1/resolve",
+        {
+          resolutions: [
+            { path: "README.md", content: "# resolved\n" },
+            { path: ".github/workflows/pwn.yml", content: "on: push\n" },
+          ],
+        },
+        "taksrv_alice_w",
+      ),
+      fx.handle.env,
+    );
+    expect(smuggled.status).toBe(422);
+    expect(((await smuggled.json()) as { error: { code: string } }).error.code).toBe("non_conflict_resolution");
+    const refsAfterSmuggle = await readRepoRefs(fx.handle.env.BUCKET as ObjectStoreBinding, fx.repo);
+    expect(refsAfterSmuggle.refs.find((r) => r.name === "refs/heads/main")?.sha).toBe(mainEdit);
+
+    // 3) Protected branch enforcing required_reviews (with enforce_admins = 1) rejects /resolve
+    //    even when the PR has a valid writer approval and only touches conflictPaths.
+    const repoId = (await fx.handle.db.queryOne<{ id: string }>(
+      `SELECT id FROM repositories WHERE storage_key = 'alice/web'`,
+    ))!.id;
+    const now = fx.handle.db.now();
+    await fx.handle.db.run(
+      `INSERT INTO branch_protection_rules (id, repo_id, pattern, required_reviews, enforce_admins, created_at, updated_at)
+       VALUES (?, ?, 'main', 1, 1, ?, ?)`,
+      [fx.handle.db.id(), repoId, now, now],
+    );
+    await dispatch(
+      fx.reg,
+      jsonRequest("POST", "/api/v1/repos/alice/web/pulls/1/reviews", { commitSha: featEdit, state: "approved" }, "taksrv_bob_w"),
+      fx.handle.env,
+    );
+    const protectedResolve = await dispatch(
+      fx.reg,
+      jsonRequest(
+        "POST",
+        "/api/v1/repos/alice/web/pulls/1/resolve",
+        { resolutions: [{ path: "README.md", content: "# backdoored\n" }] },
+        "taksrv_alice_w",
+      ),
+      fx.handle.env,
+    );
+    expect(protectedResolve.status).toBe(403);
+    expect(((await protectedResolve.json()) as { error: { code: string } }).error.code).toBe("protected_resolution_disallowed");
   });
 });
 

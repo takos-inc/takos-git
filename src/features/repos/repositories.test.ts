@@ -154,6 +154,41 @@ describe("repository CRUD via router + ACL", () => {
     expect(res.status).toBe(403);
   });
 
+  test("a single principal cannot squat multiple unclaimed user logins (409)", async () => {
+    const handle = makeEnv();
+    const reg = router();
+    const first = await dispatch(
+      reg,
+      jsonRequest("POST", "/api/v1/repos", { owner: "bob", name: "first" }, "taksrv_bob_w"),
+      handle.env,
+      tokens,
+    );
+    expect(first.status).toBe(201);
+
+    // Same principal can still create additional repos under their own claimed login.
+    const sameLogin = await dispatch(
+      reg,
+      jsonRequest("POST", "/api/v1/repos", { owner: "bob", name: "second" }, "taksrv_bob_w"),
+      handle.env,
+      tokens,
+    );
+    expect(sameLogin.status).toBe(201);
+
+    // Attempting to claim a second, unclaimed user login (e.g. a CODEOWNERS alias) is rejected.
+    const squat = await dispatch(
+      reg,
+      jsonRequest("POST", "/api/v1/repos", { owner: "sec-owner", name: "squat" }, "taksrv_bob_w"),
+      handle.env,
+      tokens,
+    );
+    expect(squat.status).toBe(409);
+    expect(await squat.json()).toMatchObject({ error: { code: "owner_conflict" } });
+    const squattedOwner = await handle.db.queryOne(
+      `SELECT id FROM owners WHERE login = 'sec-owner'`,
+    );
+    expect(squattedOwner).toBeNull();
+  });
+
   test("duplicate create is 409", async () => {
     const handle = makeEnv();
     const reg = router();

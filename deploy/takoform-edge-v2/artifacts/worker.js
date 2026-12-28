@@ -2714,11 +2714,27 @@ async function ensureUserOwner(db, principal, login) {
     }
     throw new OwnerConflictError(login);
   }
+  const existingForPrincipal = await db.queryOne(`SELECT id FROM owners WHERE principal_id = ? AND type = 'user' LIMIT 1`, [principal.id]);
+  if (existingForPrincipal) {
+    throw new OwnerConflictError(login);
+  }
   const now = db.now();
   try {
-    await db.run(`INSERT INTO owners (id, login, type, principal_id, display_name, created_at, updated_at)
-       VALUES (?, ?, 'user', ?, ?, ?, ?)`, [db.id(), login, principal.id, principal.displayName ?? null, now, now]);
-  } catch {
+    const result = await db.run(`INSERT INTO owners (id, login, type, principal_id, display_name, created_at, updated_at)
+       SELECT ?, ?, 'user', ?, ?, ?, ?
+        WHERE NOT EXISTS (
+          SELECT 1 FROM owners WHERE principal_id = ? AND type = 'user'
+        )`, [db.id(), login, principal.id, principal.displayName ?? null, now, now, principal.id]);
+    if (Number(result.meta.changes ?? 0) !== 1) {
+      const raced = await resolveOwner(db, login);
+      if (raced && raced.type === "user" && raced.principalId === principal.id) {
+        return raced;
+      }
+      throw new OwnerConflictError(login);
+    }
+  } catch (error) {
+    if (error instanceof OwnerConflictError)
+      throw error;
     const raced = await resolveOwner(db, login);
     if (raced && raced.type === "user" && raced.principalId === principal.id) {
       return raced;
@@ -2726,8 +2742,9 @@ async function ensureUserOwner(db, principal, login) {
     throw new OwnerConflictError(login);
   }
   const created = await resolveOwner(db, login);
-  if (!created)
+  if (!created || created.type !== "user" || created.principalId !== principal.id) {
     throw new OwnerConflictError(login);
+  }
   return created;
 }
 async function createOrgOwner(db, principal, login, displayName) {
@@ -2766,9 +2783,25 @@ async function ensureOwnerForNamespace(db, login, principalId) {
     return existing;
   const now = db.now();
   try {
-    await db.run(`INSERT INTO owners (id, login, type, principal_id, created_at, updated_at)
-       VALUES (?, ?, 'user', ?, ?, ?)`, [db.id(), login, principalId, now, now]);
-  } catch {
+    if (principalId !== null) {
+      const result = await db.run(`INSERT INTO owners (id, login, type, principal_id, created_at, updated_at)
+         SELECT ?, ?, 'user', ?, ?, ?
+          WHERE NOT EXISTS (
+            SELECT 1 FROM owners WHERE principal_id = ? AND type = 'user'
+          )`, [db.id(), login, principalId, now, now, principalId]);
+      if (Number(result.meta.changes ?? 0) !== 1) {
+        const raced = await resolveOwner(db, login);
+        if (raced)
+          return raced;
+        throw new OwnerConflictError(login);
+      }
+    } else {
+      await db.run(`INSERT INTO owners (id, login, type, principal_id, created_at, updated_at)
+         VALUES (?, ?, 'user', NULL, ?, ?)`, [db.id(), login, now, now]);
+    }
+  } catch (error) {
+    if (error instanceof OwnerConflictError)
+      throw error;
     const raced = await resolveOwner(db, login);
     if (raced)
       return raced;
@@ -10982,6 +11015,24 @@ async function resolveConflictsAndMerge(params) {
   if (!baseCommit || !localCommit || !incomingCommit) {
     return fail2(500, "commit_unreadable", "Failed to load commits.");
   }
+  const merged = await mergeTrees3Way(objects, baseCommit.tree, localCommit.tree, incomingCommit.tree);
+  if (merged.conflicts.length === 0) {
+    return fail2(409, "no_conflicts", "Pull request has no merge conflicts to resolve.");
+  }
+  const conflictPaths = new Set(merged.conflicts.map((c) => c.path));
+  for (const resolution of resolutions) {
+    if (!conflictPaths.has(resolution.path)) {
+      return fail2(422, "non_conflict_resolution", `Resolution path is not in conflict: ${resolution.path}`, { path: resolution.path });
+    }
+  }
+  const resolvedPaths = new Set(resolutions.map((r) => r.path));
+  for (const conflict of merged.conflicts) {
+    if (!resolvedPaths.has(conflict.path)) {
+      return fail2(400, "conflict_unresolved", `Conflict not resolved for path: ${conflict.path}`, {
+        path: conflict.path
+      });
+    }
+  }
   const changes = [];
   for (const resolution of resolutions) {
     if (resolution.delete) {
@@ -10991,27 +11042,17 @@ async function resolveConflictsAndMerge(params) {
       changes.push({ path: resolution.path, sha, mode: "100644" });
     }
   }
-  const merged = await mergeTrees3Way(objects, baseCommit.tree, localCommit.tree, incomingCommit.tree);
   const [baseFiles, localFiles, incomingFiles] = await Promise.all([
     flattenTree(objects, baseCommit.tree),
     flattenTree(objects, localCommit.tree),
     flattenTree(objects, incomingCommit.tree)
   ]);
-  const conflictPaths = new Set(merged.conflicts.map((c) => c.path));
   const mergedFiles = buildMergedFileMap(baseFiles, localFiles, incomingFiles, conflictPaths);
   for (const change of changes) {
     if (change.sha === null)
       mergedFiles.delete(change.path);
     else
       mergedFiles.set(change.path, { sha: change.sha, mode: change.mode });
-  }
-  const resolvedPaths = new Set(resolutions.map((r) => r.path));
-  for (const conflict of merged.conflicts) {
-    if (!resolvedPaths.has(conflict.path) && !mergedFiles.has(conflict.path)) {
-      return fail2(400, "conflict_unresolved", `Conflict not resolved for path: ${conflict.path}`, {
-        path: conflict.path
-      });
-    }
   }
   const fileList = [...mergedFiles.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([path, entry]) => ({ path, sha: entry.sha, mode: entry.mode }));
   const treeSha = await buildTreeFromPaths(objects, fileList);
@@ -11058,7 +11099,10 @@ async function evaluateMergeProtection(db, repoId, prId, baseRef, headSha, role,
   let reviewRows = [];
   if (needReviews) {
     try {
-      reviewRows = await loadReviewVerdicts(db, prId);
+      const allReviewRows = await loadReviewVerdicts(db, prId);
+      const reviewerIds = allReviewRows.flatMap((row) => row.reviewer_id ? [row.reviewer_id] : []);
+      const eligible = await eligibleReviewerIds(db, repoId, reviewerIds);
+      reviewRows = allReviewRows.filter((row) => row.reviewer_id !== null && eligible.has(row.reviewer_id));
     } catch {
       return {
         ok: false,
@@ -11088,6 +11132,14 @@ async function evaluateMergeProtection(db, repoId, prId, baseRef, headSha, role,
         };
       }
     }
+    const contexts = parseContexts(rule.required_status_checks);
+    if (context.directResolution && (rule.required_reviews > 0 || rule.require_code_owner === 1 || contexts.length > 0)) {
+      return {
+        ok: false,
+        code: "protected_resolution_disallowed",
+        message: "Direct server-side conflict resolution is not allowed when branch protection requires reviews, code owners, or status checks. Resolve conflicts on the head branch instead."
+      };
+    }
     if (rule.required_reviews > 0 || rule.require_code_owner === 1) {
       const verdicts = latestReviewVerdicts(reviewRows, headSha, rule.dismiss_stale_reviews === 1, context.authorId);
       if (verdicts.changesRequested) {
@@ -11109,12 +11161,11 @@ async function evaluateMergeProtection(db, repoId, prId, baseRef, headSha, role,
         };
       }
       if (rule.require_code_owner === 1) {
-        const owners = await evaluateCodeOwners(db, context, headSha, verdicts.approvedReviewerIds);
+        const owners = await evaluateCodeOwners(db, repoId, context, headSha, verdicts.approvedReviewerIds);
         if (!owners.ok)
           return owners.result;
       }
     }
-    const contexts = parseContexts(rule.required_status_checks);
     if (contexts.length > 0) {
       const missing = await unsatisfiedContexts(db, repoId, headSha, contexts);
       if (missing.length > 0) {
@@ -11142,6 +11193,48 @@ async function loadReviewVerdicts(db, prId) {
        FROM pr_reviews
       WHERE pr_id = ?
       ORDER BY created_at ASC, id ASC`, [prId]);
+}
+async function eligibleReviewerIds(db, repoId, reviewerIds) {
+  const distinct = [...new Set(reviewerIds)];
+  if (distinct.length === 0)
+    return new Set;
+  const repo = await db.queryOne(`SELECT r.owner_id, o.type AS owner_type, o.principal_id AS owner_principal_id
+       FROM repositories r
+       JOIN owners o ON o.id = r.owner_id
+      WHERE r.id = ? AND r.lifecycle_state = 'active'
+      LIMIT 1`, [repoId]);
+  if (!repo) {
+    throw new Error("repository metadata is unreadable for reviewer eligibility");
+  }
+  const eligible = new Set;
+  if (repo.owner_type === "user" && repo.owner_principal_id && distinct.includes(repo.owner_principal_id)) {
+    eligible.add(repo.owner_principal_id);
+  }
+  for (const chunk of chunkForD1In(distinct)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    if (repo.owner_type === "org") {
+      const admins = await db.query(`SELECT principal_id
+           FROM org_memberships
+          WHERE owner_id = ? AND role = 'admin'
+            AND principal_id IN (${placeholders})`, [repo.owner_id, ...chunk]);
+      for (const row of admins)
+        eligible.add(row.principal_id);
+    }
+    const collabs = await db.query(`SELECT principal_id
+         FROM repo_collaborators
+        WHERE repo_id = ? AND role IN ('writer', 'maintainer', 'owner')
+          AND principal_id IN (${placeholders})`, [repoId, ...chunk]);
+    for (const row of collabs)
+      eligible.add(row.principal_id);
+    const teamGrants = await db.query(`SELECT DISTINCT tm.principal_id
+         FROM team_repo_access tra
+         JOIN team_members tm ON tm.team_id = tra.team_id
+        WHERE tra.repo_id = ? AND tra.role IN ('writer', 'maintainer', 'owner')
+          AND tm.principal_id IN (${placeholders})`, [repoId, ...chunk]);
+    for (const row of teamGrants)
+      eligible.add(row.principal_id);
+  }
+  return eligible;
 }
 function latestReviewVerdicts(rows, headSha, dismissStale, authorId) {
   const latest = new Map;
@@ -11260,7 +11353,7 @@ function ownersForPath(rules, path) {
   }
   return owners;
 }
-async function approvedOwnerAliases(db, reviewerIds) {
+async function approvedOwnerAliases(db, repoId, reviewerIds) {
   if (reviewerIds.size === 0) {
     return { subjects: new Set, aliases: new Set };
   }
@@ -11269,15 +11362,22 @@ async function approvedOwnerAliases(db, reviewerIds) {
   const aliases = new Set;
   for (const chunk of chunkForD1In(ids)) {
     const placeholders = chunk.map(() => "?").join(", ");
-    const principals = await db.query(`SELECT p.id, p.subject, o.login
+    const principals = await db.query(`SELECT p.id, p.subject,
+              (SELECT o.login
+                 FROM owners o
+                WHERE o.principal_id = p.id AND o.type = 'user'
+                ORDER BY o.created_at ASC, o.id ASC
+                LIMIT 1) AS login
          FROM principals p
-         LEFT JOIN owners o ON o.principal_id = p.id AND o.type = 'user'
         WHERE p.id IN (${placeholders})`, chunk);
-    const teams = await db.query(`SELECT tm.principal_id, o.login || '/' || t.slug AS alias
+    const teams = await db.query(`SELECT DISTINCT tm.principal_id, o.login || '/' || t.slug AS alias
          FROM team_members tm
+         JOIN team_repo_access tra ON tra.team_id = tm.team_id
          JOIN teams t ON t.id = tm.team_id
          JOIN owners o ON o.id = t.owner_id
-        WHERE tm.principal_id IN (${placeholders})`, chunk);
+        WHERE tra.repo_id = ?
+          AND tra.role IN ('writer', 'maintainer', 'owner')
+          AND tm.principal_id IN (${placeholders})`, [repoId, ...chunk]);
     for (const principal of principals) {
       subjects.add(principal.subject);
       if (principal.login)
@@ -11288,7 +11388,7 @@ async function approvedOwnerAliases(db, reviewerIds) {
   }
   return { subjects, aliases };
 }
-async function evaluateCodeOwners(db, context, headSha, approvedReviewerIds) {
+async function evaluateCodeOwners(db, repoId, context, headSha, approvedReviewerIds) {
   try {
     const objects = repositoryObjectStore(context.bucket, context.repoKey);
     const rules = await readCodeOwnerRules(objects, context.baseSha);
@@ -11318,7 +11418,7 @@ async function evaluateCodeOwners(db, context, headSha, approvedReviewerIds) {
       if (entry.oldPath)
         paths.add(entry.oldPath);
     }
-    const identities = await approvedOwnerAliases(db, approvedReviewerIds);
+    const identities = await approvedOwnerAliases(db, repoId, approvedReviewerIds);
     const missing = [];
     for (const path of paths) {
       const owners = ownersForPath(rules, path);
@@ -11500,7 +11600,8 @@ async function handleResolve(ctx, prctx) {
     baseSha: gitState.baseSha,
     mergeBaseSha: gitState.mergeBaseSha,
     authorId: pr.authorId,
-    actorId: access.auth.principal.id
+    actorId: access.auth.principal.id,
+    directResolution: true
   });
   if (!protection.ok) {
     return errorResponse2(403, protection.code, protection.message, protection.details);
@@ -13107,6 +13208,208 @@ var SIGNATURE_HEADER = "x-takos-git-signature-256";
 var EVENT_HEADER = "x-takos-git-event";
 var DELIVERY_HEADER = "x-takos-git-delivery";
 
+// src/features/webhooks/ssrf.ts
+var MAX_WEBHOOK_URL_LENGTH = 2048;
+var BLOCKED_HOST_EXACT = new Set([
+  "localhost",
+  "metadata.goog",
+  "metadata.google.internal",
+  "instance-data"
+]);
+var BLOCKED_HOST_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".localdomain",
+  ".internal",
+  ".lan",
+  ".home.arpa",
+  ".intranet",
+  ".corp",
+  ".private"
+];
+
+class WebhookTargetBlockedError extends Error {
+  constructor(message = "destination is not allowed") {
+    super(message);
+    this.name = "WebhookTargetBlockedError";
+  }
+}
+function parseIpv4Octets(host) {
+  const parts = host.split(".");
+  if (parts.length !== 4)
+    return null;
+  const octets = [];
+  for (const part of parts) {
+    if (!/^(?:0|[1-9][0-9]{0,2})$/u.test(part))
+      return null;
+    const value = Number(part);
+    if (value < 0 || value > 255)
+      return null;
+    octets.push(value);
+  }
+  return [octets[0], octets[1], octets[2], octets[3]];
+}
+function isDisallowedIpv4Octets([a, b, c]) {
+  if (a === 0)
+    return true;
+  if (a === 10)
+    return true;
+  if (a === 100 && b >= 64 && b <= 127)
+    return true;
+  if (a === 127)
+    return true;
+  if (a === 169 && b === 254)
+    return true;
+  if (a === 172 && b >= 16 && b <= 31)
+    return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2))
+    return true;
+  if (a === 192 && b === 88 && c === 99)
+    return true;
+  if (a === 192 && b === 168)
+    return true;
+  if (a === 198 && (b === 18 || b === 19))
+    return true;
+  if (a === 198 && b === 51 && c === 100)
+    return true;
+  if (a === 203 && b === 0 && c === 113)
+    return true;
+  if (a >= 224)
+    return true;
+  return false;
+}
+function parseIpv6Groups(raw) {
+  const host = raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  if (!host.includes(":") || host.includes("%"))
+    return null;
+  const doubleColonParts = host.split("::");
+  if (doubleColonParts.length > 2)
+    return null;
+  const parseSide = (side) => {
+    if (side === "")
+      return [];
+    const tokens = side.split(":");
+    const out = [];
+    for (let i = 0;i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (token.includes(".")) {
+        if (i !== tokens.length - 1)
+          return null;
+        const ipv4 = parseIpv4Octets(token);
+        if (!ipv4)
+          return null;
+        out.push(ipv4[0] << 8 | ipv4[1], ipv4[2] << 8 | ipv4[3]);
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/u.test(token))
+          return null;
+        out.push(Number.parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+  if (doubleColonParts.length === 1) {
+    const groups = parseSide(doubleColonParts[0]);
+    if (!groups || groups.length !== 8)
+      return null;
+    return Uint16Array.from(groups);
+  }
+  const left = parseSide(doubleColonParts[0]);
+  const right = parseSide(doubleColonParts[1]);
+  if (!left || !right)
+    return null;
+  const fill = 8 - (left.length + right.length);
+  if (fill < 1)
+    return null;
+  const result = new Uint16Array(8);
+  for (let i = 0;i < left.length; i += 1)
+    result[i] = left[i];
+  for (let i = 0;i < right.length; i += 1)
+    result[left.length + fill + i] = right[i];
+  return result;
+}
+function isDisallowedIpv6Groups(groups) {
+  const first = groups[0];
+  const second = groups[1];
+  const third = groups[2];
+  if ((first & 57344) !== 8192)
+    return true;
+  if (first === 8193 && second === 0)
+    return true;
+  if (first === 8193 && second === 2 && third === 0)
+    return true;
+  if (first === 8193 && (second & 65520) === 16)
+    return true;
+  if (first === 8193 && (second & 65520) === 32)
+    return true;
+  if (first === 8193 && second === 3512)
+    return true;
+  if (first === 8194)
+    return true;
+  return false;
+}
+function isIpLiteral(raw) {
+  const unwrapped = raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  return parseIpv4Octets(unwrapped) !== null || parseIpv6Groups(unwrapped) !== null;
+}
+function isPublicIpLiteral(raw) {
+  const unwrapped = raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  if (unwrapped.includes("%"))
+    return false;
+  const ipv4 = parseIpv4Octets(unwrapped);
+  if (ipv4)
+    return !isDisallowedIpv4Octets(ipv4);
+  const ipv6 = parseIpv6Groups(unwrapped);
+  if (ipv6)
+    return !isDisallowedIpv6Groups(ipv6);
+  return false;
+}
+function validateWebhookUrl(value) {
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_WEBHOOK_URL_LENGTH || /[\x00-\x1f\x7f]/u.test(value)) {
+    return { ok: false, reason: "invalid_url" };
+  }
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return { ok: false, reason: "invalid_url" };
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return { ok: false, reason: "unsupported_protocol" };
+  }
+  if (url.username !== "" || url.password !== "") {
+    return { ok: false, reason: "credentials_not_allowed" };
+  }
+  const rawHost = url.hostname.toLowerCase();
+  if (rawHost === "")
+    return { ok: false, reason: "empty_host" };
+  const unwrapped = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+  const hostNoDot = unwrapped.replace(/\.+$/u, "");
+  if (hostNoDot === "")
+    return { ok: false, reason: "empty_host" };
+  if (rawHost.startsWith("[") || unwrapped.includes(":") || isIpLiteral(hostNoDot)) {
+    if (!isPublicIpLiteral(hostNoDot)) {
+      return { ok: false, reason: "disallowed_ip" };
+    }
+    return { ok: true, url };
+  }
+  if (!hostNoDot.includes(".")) {
+    return { ok: false, reason: "internal_hostname" };
+  }
+  if (BLOCKED_HOST_EXACT.has(hostNoDot)) {
+    return { ok: false, reason: "internal_hostname" };
+  }
+  for (const suffix of BLOCKED_HOST_SUFFIXES) {
+    if (hostNoDot.endsWith(suffix)) {
+      return { ok: false, reason: "internal_hostname" };
+    }
+  }
+  const labels = hostNoDot.split(".");
+  if (labels.some((label) => label.length === 0)) {
+    return { ok: false, reason: "invalid_hostname" };
+  }
+  return { ok: true, url };
+}
+
 // src/features/webhooks/service.ts
 var MAX_DELIVERY_ATTEMPTS = 5;
 var DEFAULT_DELIVERY_TIMEOUT_MS = 1e4;
@@ -13393,6 +13696,16 @@ async function deliverExisting(db, deliveryId, deps) {
   }
   await db.run(`UPDATE webhook_deliveries SET request_headers = ?, updated_at = ?
      WHERE id = ? AND claim_token = ?`, [JSON.stringify(headers), db.now(), row.id, claimToken]);
+  const validatedTarget = validateWebhookUrl(hook.url);
+  if (!validatedTarget.ok) {
+    return finishAttempt(db, row, {
+      status: "failed",
+      responseStatus: null,
+      responseMs: 0,
+      error: "delivery blocked: destination URL is not allowed",
+      permanent: true
+    });
+  }
   const fetchImpl = deps.fetchImpl ?? fetch;
   const timeoutMs = Math.max(1, Math.min(deps.deliveryTimeoutMs ?? DEFAULT_DELIVERY_TIMEOUT_MS, 30000));
   const controller = new AbortController;
@@ -13400,19 +13713,30 @@ async function deliverExisting(db, deliveryId, deps) {
   const startedAt = Date.now();
   let responseStatus = null;
   let error = null;
+  let permanent = false;
   try {
     const response = await fetchImpl(hook.url, {
       method: "POST",
       headers,
       body,
-      signal: controller.signal
+      signal: controller.signal,
+      redirect: "manual"
     });
     responseStatus = response.status;
-    if (response.status < 200 || response.status >= 300) {
+    if (response.status >= 300 && response.status < 400) {
+      error = `redirect not allowed: ${response.status}`;
+    } else if (response.status < 200 || response.status >= 300) {
       error = `non-2xx response: ${response.status}`;
     }
   } catch (cause) {
-    error = controller.signal.aborted ? "delivery timed out" : cause instanceof Error ? cause.message.slice(0, MAX_ERROR_LENGTH) : "delivery failed";
+    if (controller.signal.aborted) {
+      error = "delivery timed out";
+    } else if (cause instanceof WebhookTargetBlockedError) {
+      error = "delivery blocked: destination address is not allowed";
+      permanent = true;
+    } else {
+      error = "delivery failed";
+    }
   } finally {
     clearTimeout(timeout);
   }
@@ -13420,7 +13744,8 @@ async function deliverExisting(db, deliveryId, deps) {
     status: error === null ? "success" : "failed",
     responseStatus,
     responseMs: Date.now() - startedAt,
-    error
+    error,
+    permanent
   });
 }
 async function processDueWebhookDeliveries(db, deps, limit = MAX_DUE_DELIVERIES) {
@@ -13481,15 +13806,7 @@ async function readJson9(request) {
   }
 }
 function validUrl(value) {
-  if (typeof value !== "string" || value.length === 0 || value.length > 2048) {
-    return false;
-  }
-  try {
-    const url = new URL(value);
-    return url.protocol === "http:" || url.protocol === "https:";
-  } catch {
-    return false;
-  }
+  return validateWebhookUrl(value).ok;
 }
 function normalizeEvents(value) {
   if (!Array.isArray(value))
@@ -13505,7 +13822,8 @@ function normalizeEvents(value) {
 function dispatchDeps(ctx) {
   return {
     encryptionKey: webhookEncryptionKey(ctx.env),
-    bucket: ctx.env.BUCKET
+    bucket: ctx.env.BUCKET,
+    ...ctx.env.WEBHOOK_FETCH ? { fetchImpl: ctx.env.WEBHOOK_FETCH } : {}
   };
 }
 async function loadHook(ctx, repoId) {
@@ -13538,7 +13856,7 @@ var createWebhook = async (ctx) => {
   if (!body)
     return errorResponse2(400, "invalid_body", "Invalid request body.");
   if (!validUrl(body.url)) {
-    return errorResponse2(400, "invalid_url", "url must be an http(s) URL.");
+    return errorResponse2(400, "invalid_url", "url must be a public http(s) URL.");
   }
   const events = normalizeEvents(body.events);
   if (!events) {
@@ -13592,7 +13910,7 @@ var patchWebhook = async (ctx) => {
   const params = [];
   if (body.url !== undefined) {
     if (!validUrl(body.url)) {
-      return errorResponse2(400, "invalid_url", "url must be an http(s) URL.");
+      return errorResponse2(400, "invalid_url", "url must be a public http(s) URL.");
     }
     sets.push("url = ?");
     params.push(body.url);
@@ -27019,7 +27337,20 @@ function writeString(header, offset, value, max) {
 function permFromGitMode(gitMode) {
   return gitMode === "100755" ? 493 : 420;
 }
+function assertSafeTarPath(rawPath) {
+  if (rawPath.length === 0 || rawPath.includes("\x00") || rawPath.includes("\\") || rawPath.startsWith("/") || /^[a-zA-Z]:/u.test(rawPath)) {
+    throw new Error(`unsafe tar member path: ${rawPath}`);
+  }
+  const segments = rawPath.split("/");
+  for (const segment of segments) {
+    if (segment === "" || segment === "." || segment === "..") {
+      throw new Error(`unsafe tar member path: ${rawPath}`);
+    }
+  }
+  return rawPath;
+}
 function buildHeader(path, size, gitMode) {
+  assertSafeTarPath(path);
   const header = new Uint8Array(BLOCK);
   writeString(header, 0, path, 100);
   writeString(header, 100, octal(permFromGitMode(gitMode), 8), 8);
@@ -27234,7 +27565,8 @@ function forkWebhookEvent(type) {
 function dispatchDeps2(env) {
   return {
     encryptionKey: webhookEncryptionKey(env),
-    bucket: env.BUCKET ?? null
+    bucket: env.BUCKET ?? null,
+    ...env.WEBHOOK_FETCH ? { fetchImpl: env.WEBHOOK_FETCH } : {}
   };
 }
 function splitStorageKey(key) {
@@ -27772,7 +28104,8 @@ async function fetchHandler(request, env, ctx, interfaceUserInfoFetch) {
 function webhookDispatchDeps(env) {
   return {
     encryptionKey: webhookEncryptionKey(env),
-    bucket: env.BUCKET
+    bucket: env.BUCKET,
+    ...env.WEBHOOK_FETCH ? { fetchImpl: env.WEBHOOK_FETCH } : {}
   };
 }
 async function drainMaintenance(env) {

@@ -147,7 +147,7 @@ describe("app sign-in preserves repository ACLs", () => {
       expect(
         (
           await dispatch("POST", "/api/v1/repos/acme/public/forks", {
-            owner: "forks",
+            owner: "personal",
             name: "copy",
           })
         ).status,

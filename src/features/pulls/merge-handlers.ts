@@ -161,6 +161,7 @@ async function handleResolve(ctx: RouteContext, prctx: PrHandlerCtx): Promise<Re
       mergeBaseSha: gitState.mergeBaseSha,
       authorId: pr.authorId,
       actorId: access.auth.principal.id,
+      directResolution: true,
     },
   );
   if (!protection.ok) {

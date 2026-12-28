@@ -30,7 +30,32 @@ function permFromGitMode(gitMode: string): number {
   return gitMode === "100755" ? 0o755 : 0o644;
 }
 
+/**
+ * Validate a tar member path is strictly relative and cannot traverse outside
+ * its extraction root. Rejects absolute paths, backslashes, NUL bytes, drive
+ * prefixes, empty segments, and `.` / `..` segments.
+ */
+export function assertSafeTarPath(rawPath: string): string {
+  if (
+    rawPath.length === 0 ||
+    rawPath.includes("\0") ||
+    rawPath.includes("\\") ||
+    rawPath.startsWith("/") ||
+    /^[a-zA-Z]:/u.test(rawPath)
+  ) {
+    throw new Error(`unsafe tar member path: ${rawPath}`);
+  }
+  const segments = rawPath.split("/");
+  for (const segment of segments) {
+    if (segment === "" || segment === "." || segment === "..") {
+      throw new Error(`unsafe tar member path: ${rawPath}`);
+    }
+  }
+  return rawPath;
+}
+
 function buildHeader(path: string, size: number, gitMode: string): Uint8Array {
+  assertSafeTarPath(path);
   const header = new Uint8Array(BLOCK);
   writeString(header, 0, path, 100);
   writeString(header, 100, octal(permFromGitMode(gitMode), 8), 8);
@@ -79,7 +104,7 @@ export function readTar(archive: Uint8Array): TarMember[] {
     offset += Math.ceil(size / BLOCK) * BLOCK;
     // Only regular files ('0' or NUL typeflag) become members.
     if ((typeflag === 0x30 || typeflag === 0x00) && name) {
-      members.push({ path: name, bytes: bytes.slice(), mode });
+      members.push({ path: assertSafeTarPath(name), bytes: bytes.slice(), mode });
     }
   }
   return members;
