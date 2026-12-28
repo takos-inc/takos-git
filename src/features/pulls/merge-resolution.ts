@@ -230,7 +230,34 @@ export async function resolveConflictsAndMerge(params: ResolveParams): Promise<M
     return fail(500, "commit_unreadable", "Failed to load commits.");
   }
 
-  // Materialize user resolutions as blobs.
+  const merged = await mergeTrees3Way(objects, baseCommit.tree, localCommit.tree, incomingCommit.tree);
+  if (merged.conflicts.length === 0) {
+    return fail(409, "no_conflicts", "Pull request has no merge conflicts to resolve.");
+  }
+
+  const conflictPaths = new Set(merged.conflicts.map((c) => c.path));
+  for (const resolution of resolutions) {
+    if (!conflictPaths.has(resolution.path)) {
+      return fail(
+        422,
+        "non_conflict_resolution",
+        `Resolution path is not in conflict: ${resolution.path}`,
+        { path: resolution.path },
+      );
+    }
+  }
+
+  const resolvedPaths = new Set(resolutions.map((r) => r.path));
+  for (const conflict of merged.conflicts) {
+    if (!resolvedPaths.has(conflict.path)) {
+      return fail(400, "conflict_unresolved", `Conflict not resolved for path: ${conflict.path}`, {
+        path: conflict.path,
+      });
+    }
+  }
+
+  // Materialize validated conflict resolutions as blobs only after all path
+  // and completeness checks pass.
   const changes: Array<{ path: string; sha: string | null; mode: string }> = [];
   for (const resolution of resolutions) {
     if (resolution.delete) {
@@ -241,27 +268,16 @@ export async function resolveConflictsAndMerge(params: ResolveParams): Promise<M
     }
   }
 
-  const merged = await mergeTrees3Way(objects, baseCommit.tree, localCommit.tree, incomingCommit.tree);
   const [baseFiles, localFiles, incomingFiles] = await Promise.all([
     flattenTree(objects, baseCommit.tree),
     flattenTree(objects, localCommit.tree),
     flattenTree(objects, incomingCommit.tree),
   ]);
-  const conflictPaths = new Set(merged.conflicts.map((c) => c.path));
   const mergedFiles = buildMergedFileMap(baseFiles, localFiles, incomingFiles, conflictPaths);
 
   for (const change of changes) {
     if (change.sha === null) mergedFiles.delete(change.path);
     else mergedFiles.set(change.path, { sha: change.sha, mode: change.mode });
-  }
-
-  const resolvedPaths = new Set(resolutions.map((r) => r.path));
-  for (const conflict of merged.conflicts) {
-    if (!resolvedPaths.has(conflict.path) && !mergedFiles.has(conflict.path)) {
-      return fail(400, "conflict_unresolved", `Conflict not resolved for path: ${conflict.path}`, {
-        path: conflict.path,
-      });
-    }
   }
 
   const fileList = [...mergedFiles.entries()]

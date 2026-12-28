@@ -49,9 +49,18 @@ services:
       dockerfile: containers/runner/Dockerfile
     image: takos-git-actions-runner:local
     restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /work:rw,nosuid,nodev,mode=0700
+      - /tmp:rw,nosuid,nodev
     environment:
       PORT: "8080"
       RUNNER_WORKSPACE: /work
+      RUNNER_SINGLE_JOB: "1"
 
 volumes:
   takos-git-data:

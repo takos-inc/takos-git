@@ -12,6 +12,7 @@
 
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
 import {
   existsSync,
   mkdirSync,
@@ -21,9 +22,17 @@ import {
   rmSync,
   statSync,
 } from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import { extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { FakeD1 } from "../src/db/fake.ts";
+import {
+  isIpLiteral,
+  isPublicIpLiteral,
+  validateWebhookUrl,
+  WebhookTargetBlockedError,
+} from "../src/features/webhooks/ssrf.ts";
 import type {
   ObjectStoreBinding,
   ObjectStoreListResult,
@@ -314,6 +323,215 @@ export function createDirAssetFetcher(distDir: string): AssetFetcher | undefined
   };
 }
 
+export interface DnsAddress {
+  readonly address: string;
+  readonly family: number;
+}
+
+export type WebhookDnsLookup = (
+  hostname: string,
+  options: { all: true; verbatim: true },
+) => Promise<readonly DnsAddress[]>;
+
+export interface SafeWebhookFetchOptions {
+  readonly lookup?: WebhookDnsLookup;
+  readonly httpRequest?: typeof http.request;
+  readonly httpsRequest?: typeof https.request;
+}
+
+function normalizeOutboundHeaders(
+  input: HeadersInit | undefined,
+  bodyBytes: Uint8Array | null,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (input) {
+    const h = new Headers(input);
+    h.forEach((value, key) => {
+      out[key] = value;
+    });
+  }
+  if (bodyBytes !== null && !("content-length" in out)) {
+    out["content-length"] = String(bodyBytes.byteLength);
+  }
+  return out;
+}
+
+async function normalizeOutboundBody(
+  body: RequestInit["body"] | undefined,
+): Promise<Uint8Array | null> {
+  if (body === undefined || body === null) return null;
+  if (typeof body === "string") return new TextEncoder().encode(body);
+  if (body instanceof Uint8Array) return body;
+  if (body instanceof ArrayBuffer) return new Uint8Array(body);
+  if (ArrayBuffer.isView(body)) {
+    return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+  }
+  return new Uint8Array(await new Response(body as BodyInit).arrayBuffer());
+}
+
+/**
+ * SSRF-hardened outbound webhook `fetch` for self-hosted Bun/Docker runtimes
+ * where Cloudflare's `global_fetch_strictly_public` flag does not apply.
+ *
+ * Validates the target URL, resolves DNS, rejects if ANY resolved IP is
+ * non-public, pins the validated IP into the `http(s).request` socket lookup
+ * (preventing DNS rebinding), preserves TLS SNI/Host verification, and never
+ * follows HTTP redirects.
+ */
+export function createSafeWebhookFetch(
+  options: SafeWebhookFetchOptions = {},
+): typeof fetch {
+  const resolveDns: WebhookDnsLookup =
+    options.lookup ??
+    ((hostname, opts) =>
+      dnsLookup(hostname, opts) as Promise<readonly DnsAddress[]>);
+  const httpReq = options.httpRequest ?? http.request;
+  const httpsReq = options.httpsRequest ?? https.request;
+
+  return (async (
+    input: RequestInfo | URL,
+    init?: RequestInit,
+  ): Promise<Response> => {
+    const rawUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    const validated = validateWebhookUrl(rawUrl);
+    if (!validated.ok) {
+      throw new WebhookTargetBlockedError(
+        `webhook destination blocked (${validated.reason})`,
+      );
+    }
+    const url = validated.url;
+    const rawHost = url.hostname;
+    const host =
+      rawHost.startsWith("[") && rawHost.endsWith("]")
+        ? rawHost.slice(1, -1)
+        : rawHost;
+
+    let pinned: DnsAddress;
+    if (isPublicIpLiteral(host)) {
+      pinned = { address: host, family: host.includes(":") ? 6 : 4 };
+    } else {
+      let resolved: readonly DnsAddress[];
+      try {
+        resolved = await resolveDns(host, { all: true, verbatim: true });
+      } catch {
+        throw new Error("webhook DNS resolution failed");
+      }
+      if (!Array.isArray(resolved) || resolved.length === 0) {
+        throw new WebhookTargetBlockedError("webhook destination resolved no addresses");
+      }
+      for (const entry of resolved) {
+        if (!entry || typeof entry.address !== "string" || !isPublicIpLiteral(entry.address)) {
+          throw new WebhookTargetBlockedError(
+            "webhook destination resolved to a disallowed IP address",
+          );
+        }
+      }
+      pinned = resolved[0]!;
+    }
+
+    if (init?.signal?.aborted) {
+      throw init.signal.reason ?? new Error("aborted");
+    }
+
+    const bodyBytes = await normalizeOutboundBody(init?.body);
+    const headers = normalizeOutboundHeaders(init?.headers, bodyBytes);
+    const isHttps = url.protocol === "https:";
+    const port = url.port ? Number(url.port) : isHttps ? 443 : 80;
+    const path = `${url.pathname || "/"}${url.search}`;
+    const pinnedLookup: http.ClientRequestArgs["lookup"] = (
+      _hostname,
+      lookupOpts,
+      callback,
+    ) => {
+      if (typeof lookupOpts === "function") {
+        (lookupOpts as (err: null, address: string, family: number) => void)(
+          null,
+          pinned.address,
+          pinned.family,
+        );
+        return;
+      }
+      if (lookupOpts && typeof lookupOpts === "object" && lookupOpts.all) {
+        (callback as unknown as (err: null, addresses: DnsAddress[]) => void)(
+          null,
+          [{ address: pinned.address, family: pinned.family }],
+        );
+        return;
+      }
+      callback(null, pinned.address, pinned.family);
+    };
+
+    return new Promise<Response>((resolveResponse, rejectResponse) => {
+      let settled = false;
+      const onAbort = () => {
+        req.destroy(
+          init?.signal?.reason instanceof Error
+            ? init.signal.reason
+            : new Error("aborted"),
+        );
+      };
+      const cleanup = () => {
+        init?.signal?.removeEventListener("abort", onAbort);
+      };
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectResponse(err);
+      };
+
+      const requestArgs: https.RequestOptions = {
+        protocol: url.protocol,
+        hostname: host,
+        port,
+        path,
+        method: init?.method ?? "POST",
+        headers,
+        lookup: pinnedLookup,
+        ...(isHttps && !isIpLiteral(host) ? { servername: host } : {}),
+      };
+      const req = (isHttps ? httpsReq : httpReq)(requestArgs, (res) => {
+        res.resume();
+        res.on("end", () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          const responseHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (typeof v === "string") responseHeaders.set(k, v);
+            else if (Array.isArray(v)) responseHeaders.set(k, v.join(", "));
+          }
+          resolveResponse(
+            new Response(null, {
+              status: res.statusCode ?? 502,
+              headers: responseHeaders,
+            }),
+          );
+        });
+        res.on("error", fail);
+      });
+
+      req.on("error", fail);
+      if (init?.signal) {
+        if (init.signal.aborted) {
+          onAbort();
+          return;
+        }
+        init.signal.addEventListener("abort", onAbort, { once: true });
+      }
+      if (bodyBytes && bodyBytes.byteLength > 0) {
+        req.write(bodyBytes);
+      }
+      req.end();
+    });
+  }) as unknown as typeof fetch;
+}
+
 export function createLocalEnv(options: {
   dataDir: string;
   baseUrl: string;
@@ -336,6 +554,7 @@ export function createLocalEnv(options: {
   const env: Env = {
     BUCKET: bucket,
     DB: db,
+    WEBHOOK_FETCH: createSafeWebhookFetch(),
     ...(assets ? { ASSETS: assets } : {}),
     APP_URL: src.APP_URL?.trim() || options.baseUrl,
     ...(src.APP_CAPSULE_ID?.trim()

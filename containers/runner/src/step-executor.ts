@@ -78,10 +78,31 @@ export interface JobExecution {
   readonly steps: StepResultReport[];
 }
 
+/**
+ * Join `sub` onto `base` while guaranteeing the result remains strictly
+ * contained within `base`. Rejects absolute paths, backslashes, NUL bytes,
+ * drive prefixes, and `..` traversal segments.
+ */
 export function joinPath(base: string, sub: string | null): string {
-  if (!sub) return base;
-  const clean = sub.replace(/^\/+/u, "");
-  return clean ? `${base.replace(/\/+$/u, "")}/${clean}` : base;
+  const cleanBase = base.replace(/\/+$/u, "");
+  if (sub === null || sub === "") return cleanBase;
+  if (
+    sub.includes("\0") ||
+    sub.includes("\\") ||
+    sub.startsWith("/") ||
+    /^[a-zA-Z]:/u.test(sub)
+  ) {
+    throw new Error(`path escapes workspace: ${sub}`);
+  }
+  const normalized: string[] = [];
+  for (const segment of sub.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      throw new Error(`path escapes workspace: ${sub}`);
+    }
+    normalized.push(segment);
+  }
+  return normalized.length > 0 ? `${cleanBase}/${normalized.join("/")}` : cleanBase;
 }
 
 /** Build the argv for a `run:` step's shell (GitHub-shaped defaults). */
@@ -224,7 +245,14 @@ async function runShellStep(
   script: string,
 ): Promise<StepOutcome> {
   const { contract } = step;
-  const cwd = joinPath(deps.workspaceDir, contract["working-directory"]);
+  let cwd: string;
+  try {
+    cwd = joinPath(deps.workspaceDir, contract["working-directory"]);
+  } catch (error) {
+    const message = errText(error);
+    await deps.log(`invalid working-directory: ${message}\n`, step.stepId);
+    return { conclusion: "failure", exitCode: null, errorMessage: message };
+  }
   // Precedence: base env < injected secrets < step's merged contract env.
   const env: Record<string, string> = {
     ...(deps.baseEnv ?? {}),

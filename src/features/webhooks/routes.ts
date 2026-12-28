@@ -30,6 +30,7 @@ import {
   sendOne,
   webhookDto,
 } from "./service.ts";
+import { validateWebhookUrl } from "./ssrf.ts";
 
 const MAX_BODY_BYTES = 32 * 1024;
 const KNOWN_EVENTS = new Set([
@@ -66,15 +67,7 @@ async function readJson(
 }
 
 function validUrl(value: unknown): value is string {
-  if (typeof value !== "string" || value.length === 0 || value.length > 2048) {
-    return false;
-  }
-  try {
-    const url = new URL(value);
-    return url.protocol === "http:" || url.protocol === "https:";
-  } catch {
-    return false;
-  }
+  return validateWebhookUrl(value).ok;
 }
 
 /** Normalize an `events` input to a de-duped list of KNOWN event names. */
@@ -92,6 +85,7 @@ function dispatchDeps(ctx: RouteContext): DispatchDeps {
   return {
     encryptionKey: webhookEncryptionKey(ctx.env),
     bucket: ctx.env.BUCKET,
+    ...(ctx.env.WEBHOOK_FETCH ? { fetchImpl: ctx.env.WEBHOOK_FETCH } : {}),
   };
 }
 
@@ -135,7 +129,7 @@ const createWebhook: Route["handler"] = async (ctx) => {
   const body = await readJson(ctx.request);
   if (!body) return errorResponse(400, "invalid_body", "Invalid request body.");
   if (!validUrl(body.url)) {
-    return errorResponse(400, "invalid_url", "url must be an http(s) URL.");
+    return errorResponse(400, "invalid_url", "url must be a public http(s) URL.");
   }
   const events = normalizeEvents(body.events);
   if (!events) {
@@ -211,7 +205,7 @@ const patchWebhook: Route["handler"] = async (ctx) => {
   const params: unknown[] = [];
   if (body.url !== undefined) {
     if (!validUrl(body.url)) {
-      return errorResponse(400, "invalid_url", "url must be an http(s) URL.");
+      return errorResponse(400, "invalid_url", "url must be a public http(s) URL.");
     }
     sets.push("url = ?");
     params.push(body.url);

@@ -38,8 +38,19 @@ async function setup(method: Method) {
   await writeRepoRefs(handle.bucket, repo, { defaultBranch: "main", refs: [{ name: "refs/heads/main", sha: base }, { name: "refs/heads/feature", sha: head }] });
   expect((await request(path.replace(/\/1$/, ""), { title: "Protected PR", head: "feature", base: "main" })).status).toBe(201);
   const repoId = (await handle.db.queryOne<{ id: string }>("SELECT id FROM repositories WHERE storage_key=?", [repo]))!.id;
+  const aliceId = (await handle.db.queryOne<{ id: string }>("SELECT id FROM principals WHERE subject='sub-alice'"))!.id;
   const now = handle.db.now();
-  await handle.db.run("INSERT INTO branch_protection_rules(id,repo_id,pattern,required_status_checks,enforce_admins,created_at,updated_at) VALUES(?,?,'main',?,1,?,?)", [handle.db.id(), repoId, JSON.stringify(["ci/build"]), now, now]);
+  if (method === "resolve") {
+    await handle.db.run(
+      "INSERT INTO branch_protection_rules(id,repo_id,pattern,restrict_push,push_allowlist,enforce_admins,created_at,updated_at) VALUES(?,?,'main',1,?,1,?,?)",
+      [handle.db.id(), repoId, JSON.stringify([aliceId]), now, now],
+    );
+  } else {
+    await handle.db.run(
+      "INSERT INTO branch_protection_rules(id,repo_id,pattern,required_status_checks,enforce_admins,created_at,updated_at) VALUES(?,?,'main',?,1,?,?)",
+      [handle.db.id(), repoId, JSON.stringify(["ci/build"]), now, now],
+    );
+  }
   async function success(sha: string) {
     await handle.db.run("INSERT INTO commit_statuses(id,repo_id,sha,context,state,created_at) VALUES(?,?,?,'ci/build','success',?)", [handle.db.id(), repoId, sha, handle.db.now()]);
   }
@@ -53,12 +64,12 @@ async function setup(method: Method) {
       ? [...refs.refs, { name: "refs/tags/kept", sha: root.commitSha }]
       : refs.refs.map(r => r.name === name ? { ...r, sha: branch === "head" ? laterHead : laterBase } : r) });
   };
-  return { ...handle, repo, path, head, laterHead, base, merge, row, advance, success };
+  return { ...handle, repo, repoId, aliceId, path, head, laterHead, base, merge, row, advance, success };
 }
 
 /** Forward every call to the real binding. The observer changes only the
- * authoritative branch after a real old-head status result, never its verdict. */
-function observe(fx: Awaited<ReturnType<typeof setup>>, window: Window, advance: () => Promise<void>) {
+ * authoritative branch after a real old-head protection check, never its verdict. */
+function observe(fx: Awaited<ReturnType<typeof setup>>, method: Method, window: Window, advance: () => Promise<void>) {
   const raw = fx.env.DB!, originals = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
   let checkedHead = false, armed = false, reads = 0, fired = false;
   async function interleave() { fired = true; armed = false; await advance(); }
@@ -69,7 +80,10 @@ function observe(fx: Awaited<ReturnType<typeof setup>>, window: Window, advance:
       run: () => stmt.run(), raw: () => stmt.raw(),
       async all<T>() {
         const result = await stmt.all<T>();
-        if (!fired && sql.includes("FROM commit_statuses s")) {
+        if (!fired && method === "resolve" && sql.includes("FROM branch_protection_rules")) {
+          checkedHead = true;
+          if (window === "protection result") await interleave(); else armed = true;
+        } else if (!fired && method !== "resolve" && sql.includes("FROM commit_statuses s")) {
           checkedHead = params[1] === fx.head;
           if (window === "protection result") await interleave(); else armed = true;
         }
@@ -96,14 +110,26 @@ describe("protected merge uses the checked refs through its CAS", () => {
     test(`${method}: stable checked commit still merges; stable unchecked head is refused`, async () => {
       const fx = await setup(method);
       try {
-        await fx.advance("head");
-        const refused = await fx.merge();
-        expect(refused.status).toBe(403);
-        expect(refused.body.error.code).toBe("required_checks_failing");
-        expect(await fx.row()).toMatchObject({ merged: 0, state: "open" });
-        await fx.success(fx.laterHead);
-        expect((await fx.merge()).status).toBe(200);
-        expect(await fx.row()).toMatchObject({ merged: 1, state: "closed" });
+        if (method === "resolve") {
+          // Disallowlist blocks resolve; allowlist permits resolve on conflicting path.
+          await fx.db.run("UPDATE branch_protection_rules SET push_allowlist = '[]' WHERE repo_id = ?", [fx.repoId]);
+          const refused = await fx.merge();
+          expect(refused.status).toBe(403);
+          expect(refused.body.error.code).toBe("protected_ref");
+          expect(await fx.row()).toMatchObject({ merged: 0, state: "open" });
+          await fx.db.run("UPDATE branch_protection_rules SET push_allowlist = ? WHERE repo_id = ?", [JSON.stringify([fx.aliceId]), fx.repoId]);
+          expect((await fx.merge()).status).toBe(200);
+          expect(await fx.row()).toMatchObject({ merged: 1, state: "closed" });
+        } else {
+          await fx.advance("head");
+          const refused = await fx.merge();
+          expect(refused.status).toBe(403);
+          expect(refused.body.error.code).toBe("required_checks_failing");
+          expect(await fx.row()).toMatchObject({ merged: 0, state: "open" });
+          await fx.success(fx.laterHead);
+          expect((await fx.merge()).status).toBe(200);
+          expect(await fx.row()).toMatchObject({ merged: 1, state: "closed" });
+        }
       } finally { fx.fake.db.close(); }
     });
     for (const branch of ["head", "base"] as const) {
@@ -112,7 +138,7 @@ describe("protected merge uses the checked refs through its CAS", () => {
           const fx = await setup(method);
           try {
             let expectedRefs: unknown;
-            const observed = observe(fx, window, async () => { await fx.advance(branch); expectedRefs = (await readRepoRefs(fx.bucket, fx.repo)).refs; });
+            const observed = observe(fx, method, window, async () => { await fx.advance(branch); expectedRefs = (await readRepoRefs(fx.bucket, fx.repo)).refs; });
             let events = 0; setRepoEventSink(() => { events++; });
             const result = await fx.merge(); setRepoEventSink(null);
             expect(observed()).toEqual({ checkedHead: true, fired: true });
@@ -125,7 +151,7 @@ describe("protected merge uses the checked refs through its CAS", () => {
             expect(events).toBe(0);
             // A new explicit request evaluates the new snapshot; no automatic
             // replay, stale receipt or stuck PR blocks legitimate recovery.
-            if (branch === "head") {
+            if (branch === "head" && method !== "resolve") {
               expect((await fx.merge()).status).toBe(403);
               await fx.success(fx.laterHead);
             }
@@ -138,11 +164,25 @@ describe("protected merge uses the checked refs through its CAS", () => {
     test(`${method}: unrelated tag change before CAS is retained and does not invalidate checked refs`, async () => {
       const fx = await setup(method);
       try {
-        const observed = observe(fx, "merge read", () => fx.advance("tag"));
+        const observed = observe(fx, method, "merge read", () => fx.advance("tag"));
         expect((await fx.merge()).status).toBe(200);
         expect(observed()).toEqual({ checkedHead: true, fired: true });
         expect((await readRepoRefs(fx.bucket, fx.repo)).refs.some(r => r.name === "refs/tags/kept")).toBe(true);
       } finally { fx.fake.db.close(); }
     });
   }
+
+  test("resolve: direct server-side resolution is refused when protection requires status checks, reviews, or code owners", async () => {
+    const fx = await setup("resolve");
+    try {
+      await fx.db.run(
+        "UPDATE branch_protection_rules SET restrict_push = 0, push_allowlist = NULL, required_status_checks = ? WHERE repo_id = ?",
+        [JSON.stringify(["ci/build"]), fx.repoId],
+      );
+      const blocked = await fx.merge();
+      expect(blocked.status).toBe(403);
+      expect(blocked.body.error.code).toBe("protected_resolution_disallowed");
+      expect(await fx.row()).toMatchObject({ merged: 0, state: "open" });
+    } finally { fx.fake.db.close(); }
+  });
 });

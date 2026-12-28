@@ -1,12 +1,16 @@
 import { describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import type http from "node:http";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetSchemaCacheForTests } from "../src/db/ensure-schema.ts";
+import { WebhookTargetBlockedError } from "../src/features/webhooks/ssrf.ts";
 import worker from "../src/worker.ts";
 import {
   createDirAssetFetcher,
   createLocalEnv,
+  createSafeWebhookFetch,
   FileSystemObjectStore,
 } from "./dev-server.ts";
 
@@ -154,5 +158,101 @@ describe("takos-git local dev server storage", () => {
     } finally {
       rmSync(outerDir, { recursive: true, force: true });
     }
+  });
+
+  test("createSafeWebhookFetch blocks private URLs, private DNS answers, rebinding, and redirects", async () => {
+    let dialed = 0;
+    let dnsCalls = 0;
+    const neverDial = (() => {
+      dialed += 1;
+      throw new Error("should not dial");
+    }) as unknown as typeof http.request;
+
+    const blockedDirect = createSafeWebhookFetch({
+      lookup: async () => {
+        dnsCalls += 1;
+        return [{ address: "93.184.216.34", family: 4 }];
+      },
+      httpRequest: neverDial,
+      httpsRequest: neverDial,
+    });
+
+    for (const url of [
+      "http://127.0.0.1:8787/healthz",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://actions-runner:8080/runs/1",
+      "http://[::ffff:127.0.0.1]/",
+    ]) {
+      await expect(blockedDirect(url, { method: "POST", body: "{}" })).rejects.toBeInstanceOf(
+        WebhookTargetBlockedError,
+      );
+    }
+    expect(dnsCalls).toBe(0);
+    expect(dialed).toBe(0);
+
+    // DNS returning any private IP (even mixed with a public IP) must be rejected before dialing.
+    const blockedDns = createSafeWebhookFetch({
+      lookup: async () => [
+        { address: "93.184.216.34", family: 4 },
+        { address: "169.254.169.254", family: 4 },
+      ],
+      httpRequest: neverDial,
+      httpsRequest: neverDial,
+    });
+    await expect(
+      blockedDns("https://rebind.example.com/hook", { method: "POST", body: "{}" }),
+    ).rejects.toBeInstanceOf(WebhookTargetBlockedError);
+    expect(dialed).toBe(0);
+
+    // Positive control: public DNS resolves once, pins the validated IP into the socket
+    // lookup (preventing rebinding), preserves SNI/Host, and returns 307 without following.
+    let lookupCount = 0;
+    let capturedServername: string | undefined;
+    let capturedPinnedAddress = "";
+    const fakeHttpsRequest = ((
+      options: http.ClientRequestArgs & { servername?: string },
+      callback: (res: EventEmitter & { statusCode: number; headers: Record<string, string>; resume(): void }) => void,
+    ) => {
+      capturedServername = options.servername;
+      options.lookup?.("rebind.example.com", {} as never, (_err, addr) => {
+        capturedPinnedAddress = String(addr);
+      });
+      const req = Object.assign(new EventEmitter(), {
+        write() {},
+        end() {
+          const res = Object.assign(new EventEmitter(), {
+            statusCode: 307,
+            headers: { location: "http://127.0.0.1:8787/admin" },
+            resume() {},
+          });
+          callback(res);
+          queueMicrotask(() => res.emit("end"));
+        },
+        destroy() {},
+      });
+      return req;
+    }) as unknown as typeof http.request;
+
+    const pinnedFetch = createSafeWebhookFetch({
+      lookup: async () => {
+        lookupCount += 1;
+        // Simulate DNS rebinding on any second lookup.
+        return lookupCount === 1
+          ? [{ address: "93.184.216.34", family: 4 }]
+          : [{ address: "127.0.0.1", family: 4 }];
+      },
+      httpsRequest: fakeHttpsRequest,
+    });
+
+    const response = await pinnedFetch("https://rebind.example.com/hook", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: '{"ok":true}',
+    });
+    expect(lookupCount).toBe(1);
+    expect(capturedServername).toBe("rebind.example.com");
+    expect(capturedPinnedAddress).toBe("93.184.216.34");
+    expect(response.status).toBe(307);
+    expect(response.headers.get("location")).toBe("http://127.0.0.1:8787/admin");
   });
 });

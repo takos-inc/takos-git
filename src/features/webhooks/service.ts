@@ -21,6 +21,7 @@ import {
   decryptSecret,
   signPayload,
 } from "./crypto.ts";
+import { validateWebhookUrl, WebhookTargetBlockedError } from "./ssrf.ts";
 
 // ============================================================================
 // Rows + DTOs
@@ -517,6 +518,17 @@ async function deliverExisting(
     [JSON.stringify(headers), db.now(), row.id, claimToken],
   );
 
+  const validatedTarget = validateWebhookUrl(hook.url);
+  if (!validatedTarget.ok) {
+    return finishAttempt(db, row, {
+      status: "failed",
+      responseStatus: null,
+      responseMs: 0,
+      error: "delivery blocked: destination URL is not allowed",
+      permanent: true,
+    });
+  }
+
   const fetchImpl = deps.fetchImpl ?? fetch;
   const timeoutMs = Math.max(
     1,
@@ -527,23 +539,31 @@ async function deliverExisting(
   const startedAt = Date.now();
   let responseStatus: number | null = null;
   let error: string | null = null;
+  let permanent = false;
   try {
     const response = await fetchImpl(hook.url, {
       method: "POST",
       headers,
       body,
       signal: controller.signal,
+      redirect: "manual",
     });
     responseStatus = response.status;
-    if (response.status < 200 || response.status >= 300) {
+    if (response.status >= 300 && response.status < 400) {
+      error = `redirect not allowed: ${response.status}`;
+    } else if (response.status < 200 || response.status >= 300) {
       error = `non-2xx response: ${response.status}`;
     }
   } catch (cause) {
-    error = controller.signal.aborted
-      ? "delivery timed out"
-      : cause instanceof Error
-        ? cause.message.slice(0, MAX_ERROR_LENGTH)
-        : "delivery failed";
+    if (controller.signal.aborted) {
+      error = "delivery timed out";
+    } else if (cause instanceof WebhookTargetBlockedError) {
+      error = "delivery blocked: destination address is not allowed";
+      permanent = true;
+    } else {
+      // Do not reflect raw socket/DNS diagnostics back to webhook admins.
+      error = "delivery failed";
+    }
   } finally {
     clearTimeout(timeout);
   }
@@ -552,6 +572,7 @@ async function deliverExisting(
     responseStatus,
     responseMs: Date.now() - startedAt,
     error,
+    permanent,
   });
 }
 

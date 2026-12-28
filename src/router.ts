@@ -63,6 +63,8 @@ export interface RouterEnv {
   APP_SESSION_SECRET?: string;
   APP_WORKSPACE_ID?: string;
   APP_CAPSULE_ID?: string;
+  /** Optional SSRF-hardened outbound webhook fetch (used by Bun/Docker self-host runtime). */
+  WEBHOOK_FETCH?: typeof fetch;
 }
 
 export interface RouteContext {

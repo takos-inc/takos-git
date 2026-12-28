@@ -168,11 +168,13 @@ resource "edge_container" "actions_runner" {
       max_instances = 4
     }
 
+    ephemeral_instance     = true
     shutdown_grace_seconds = 30
     egress                 = var.actions_runner_outbound_internet ? "internet" : "none"
 
     env = {
-      RUNNER_WORKSPACE = "/work"
+      RUNNER_WORKSPACE  = "/work"
+      RUNNER_SINGLE_JOB = "1"
     }
   }
 }
@@ -183,7 +185,8 @@ resource "edge_worker" "worker" {
   private_inputs_wo_version = length(local.worker_private_names) > 0 ? var.private_inputs_version : null
 
   spec = {
-    compatibility_date = "2026-04-01"
+    compatibility_date  = "2026-04-01"
+    compatibility_flags = ["global_fetch_strictly_public"]
 
     code = {
       manifest = local.worker_artifact

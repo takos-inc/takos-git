@@ -62,6 +62,11 @@ run "default_zero_config_pinned_artifact_plan" {
     condition     = edge_object_bucket.objects.name == "takos-git-objects" && length(edge_sqlite_database.metadata) == 1 && length(edge_container.actions_runner) == 0
     error_message = "Expected Pure-Edge defaults: BUCKET + DB and zero containers."
   }
+
+  assert {
+    condition     = contains(edge_worker.worker.spec.compatibility_flags, "global_fetch_strictly_public")
+    error_message = "Expected global_fetch_strictly_public compatibility flag on Edge Worker."
+  }
 }
 
 run "default_metadata_and_oidc_plan" {
@@ -142,8 +147,8 @@ run "actions_stack_enabled" {
   }
 
   assert {
-    condition     = edge_container.actions_runner[0].spec.exposure == "private" && edge_container.actions_runner[0].spec.egress == "none"
-    error_message = "Expected private default-deny egress Actions runner container."
+    condition     = edge_container.actions_runner[0].spec.exposure == "private" && edge_container.actions_runner[0].spec.egress == "none" && edge_container.actions_runner[0].spec.ephemeral_instance == true && edge_container.actions_runner[0].spec.scaling.min_instances == 0 && edge_container.actions_runner[0].spec.env.RUNNER_SINGLE_JOB == "1"
+    error_message = "Expected private default-deny egress ephemeral single-job Actions runner container."
   }
 }
 
