@@ -173,7 +173,7 @@ describe("dispatchWebhook fan-out", () => {
     expect(outcomes).toHaveLength(0);
   });
 
-  test("captures a failed send without throwing", async () => {
+  test("captures a failed send without throwing and sanitizes socket diagnostics", async () => {
     const handle = envWithKey();
     const reg = router();
     await seedRepoAndHook(handle, reg, { url: "https://a.example", events: ["push"], secret: "s3cr3t" });
@@ -181,7 +181,7 @@ describe("dispatchWebhook fan-out", () => {
       `SELECT id FROM repositories WHERE storage_key = 'alice/web'`,
     );
     const fetchImpl = (async () => {
-      throw new Error("connection refused");
+      throw new Error("ECONNREFUSED 10.0.0.5:6379 internal-redis");
     }) as unknown as typeof fetch;
     const outcomes = await dispatchWebhook(handle.db, repoRow!.id, "push", {}, {
       encryptionKey: KEY,
@@ -194,7 +194,70 @@ describe("dispatchWebhook fan-out", () => {
       [outcomes[0].deliveryId],
     );
     expect(row!.status).toBe("failed");
-    expect(row!.error).toContain("connection refused");
+    expect(row!.error).toBe("delivery failed");
+    expect(row!.error).not.toContain("10.0.0.5");
+    expect(row!.error).not.toContain("ECONNREFUSED");
+  });
+
+  test("disables redirects (redirect: 'manual') and treats 3xx as failed without following", async () => {
+    const handle = envWithKey();
+    const reg = router();
+    await seedRepoAndHook(handle, reg, { url: "https://hook.example/redirect", events: ["push"], secret: "s3cr3t" });
+    const repoRow = await handle.db.queryOne<{ id: string }>(
+      `SELECT id FROM repositories WHERE storage_key = 'alice/web'`,
+    );
+    let capturedRedirect: RequestRedirect | undefined;
+    const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedRedirect = init?.redirect;
+      return new Response(null, {
+        status: 307,
+        headers: { location: "http://169.254.169.254/latest/meta-data/" },
+      });
+    }) as unknown as typeof fetch;
+    const outcomes = await dispatchWebhook(handle.db, repoRow!.id, "push", {}, {
+      encryptionKey: KEY,
+      bucket: handle.bucket,
+      fetchImpl,
+    });
+    expect(capturedRedirect).toBe("manual");
+    expect(outcomes[0]).toMatchObject({ status: "failed", responseStatus: 307 });
+    const row = await handle.db.queryOne<{ error: string }>(
+      `SELECT error FROM webhook_deliveries WHERE id = ?`,
+      [outcomes[0].deliveryId],
+    );
+    expect(row!.error).toBe("redirect not allowed: 307");
+  });
+
+  test("blocks pre-existing disallowed webhook URLs at delivery time before calling fetch", async () => {
+    const handle = envWithKey();
+    const reg = router();
+    const hookId = await seedRepoAndHook(handle, reg, { url: "https://hook.example/ok", events: ["push"], secret: "s3cr3t" });
+    const repoRow = await handle.db.queryOne<{ id: string }>(
+      `SELECT id FROM repositories WHERE storage_key = 'alice/web'`,
+    );
+    // Simulate a legacy or tampered DB row pointing at cloud metadata.
+    await handle.db.run(
+      `UPDATE webhooks SET url = 'http://169.254.169.254/latest/meta-data/' WHERE id = ?`,
+      [hookId],
+    );
+    let sent = 0;
+    const fetchImpl = (async () => {
+      sent += 1;
+      return new Response("ok", { status: 200 });
+    }) as unknown as typeof fetch;
+    const outcomes = await dispatchWebhook(handle.db, repoRow!.id, "push", {}, {
+      encryptionKey: KEY,
+      bucket: handle.bucket,
+      fetchImpl,
+    });
+    expect(sent).toBe(0);
+    expect(outcomes[0]).toMatchObject({ status: "failed", responseStatus: null });
+    const row = await handle.db.queryOne<{ error: string; next_attempt_at: number | null }>(
+      `SELECT error, next_attempt_at FROM webhook_deliveries WHERE id = ?`,
+      [outcomes[0].deliveryId],
+    );
+    expect(row!.error).toContain("delivery blocked");
+    expect(row!.next_attempt_at).toBeNull();
   });
 });
 
@@ -307,6 +370,62 @@ describe("webhook CRUD routes", () => {
       handle.env,
     );
     expect(badEvent.status).toBe(400);
+  });
+
+  test("rejects private, loopback, metadata, IPv6-mapped, internal, and credentialed URLs on create and patch", async () => {
+    const handle = envWithKey();
+    const reg = router();
+    const hookId = await seedRepoAndHook(handle, reg);
+
+    const blockedUrls = [
+      "http://127.0.0.1:8787/healthz",
+      "http://127.1/admin",
+      "http://0.0.0.0:8080/runs/1",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://10.0.0.1/internal",
+      "http://172.16.0.1/internal",
+      "http://192.168.1.1/internal",
+      "http://100.64.0.1/cgnat",
+      "http://[::1]:8080/",
+      "http://[::ffff:127.0.0.1]/",
+      "http://[::ffff:169.254.169.254]/",
+      "http://[fe80::1]/",
+      "http://[fc00::1]/",
+      "http://localhost:8080/runs/1",
+      "http://sub.localhost/hook",
+      "http://actions-runner:8080/runs/1",
+      "http://metadata.google.internal/computeMetadata/v1/",
+      "http://service.local/hook",
+      "https://user:pass@hook.example/receive",
+    ];
+
+    for (const url of blockedUrls) {
+      const created = await dispatch(
+        reg,
+        jsonRequest("POST", "/api/v1/repos/alice/web/webhooks", { url, events: ["push"], secret: "s3cr3t" }, "taksrv_alice_a"),
+        handle.env,
+      );
+      expect(created.status).toBe(400);
+      const patched = await dispatch(
+        reg,
+        jsonRequest("PATCH", `/api/v1/repos/alice/web/webhooks/${hookId}`, { url }, "taksrv_alice_a"),
+        handle.env,
+      );
+      expect(patched.status).toBe(400);
+    }
+
+    // Positive controls: public DNS and public IPv4/IPv6 literals remain accepted.
+    for (const allowedUrl of [
+      "https://93.184.216.34/webhook",
+      "https://[2606:2800:220:1:248:1893:25c8:1946]/hook",
+    ]) {
+      const patched = await dispatch(
+        reg,
+        jsonRequest("PATCH", `/api/v1/repos/alice/web/webhooks/${hookId}`, { url: allowedUrl }, "taksrv_alice_a"),
+        handle.env,
+      );
+      expect(patched.status).toBe(200);
+    }
   });
 
   test("creating without a secret, or clearing one, is refused", async () => {

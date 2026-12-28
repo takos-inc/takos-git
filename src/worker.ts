@@ -120,6 +120,8 @@ export interface Env {
   APP_WORKSPACE_ID?: string;
   APP_CAPSULE_ID?: string;
   WEBHOOK_SECRET_KEY?: string;
+  /** Optional SSRF-hardened outbound webhook fetch (used by Bun/Docker self-host runtime). */
+  WEBHOOK_FETCH?: typeof fetch;
 
   // --- Self-hosted Actions runner bindings (main.tf `enable_actions`) ---
   // All optional/undefined when Actions is off; the control plane degrades to
@@ -806,6 +808,7 @@ function webhookDispatchDeps(env: Env): WebhookDispatchDeps {
   return {
     encryptionKey: webhookEncryptionKey(env),
     bucket: env.BUCKET,
+    ...(env.WEBHOOK_FETCH ? { fetchImpl: env.WEBHOOK_FETCH } : {}),
   };
 }
 

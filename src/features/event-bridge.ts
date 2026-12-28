@@ -38,6 +38,7 @@ interface BridgeEnv {
   BUCKET?: DispatchDeps["bucket"];
   WEBHOOK_SECRET_KEY?: string;
   APP_SESSION_SECRET?: string;
+  WEBHOOK_FETCH?: typeof fetch;
 }
 
 /**
@@ -73,6 +74,7 @@ function dispatchDeps(env: BridgeEnv): DispatchDeps {
   return {
     encryptionKey: webhookEncryptionKey(env as never),
     bucket: env.BUCKET ?? null,
+    ...(env.WEBHOOK_FETCH ? { fetchImpl: env.WEBHOOK_FETCH } : {}),
   };
 }
 

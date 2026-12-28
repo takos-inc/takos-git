@@ -30,20 +30,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates git curl jq unzip xz-utils build-essential python3 \
     && rm -rf /var/lib/apt/lists/*
 
-# Non-root user + a dedicated workspace jail. Steps of one job share this tree.
+# Non-root user + a dedicated workspace jail. Each job gets a fresh ephemeral
+# container instance and its own workspace directory under /work.
 RUN groupadd -r runner && useradd -r -g runner -m runner \
-    && mkdir -p /work && chown runner:runner /work
+    && mkdir -p /work && chown runner:runner /work && chmod 0700 /work
 
 WORKDIR /app
 
 # Preserve the repo-relative layout the container sources import against.
-COPY --chown=runner:runner containers/runner/ ./containers/runner/
-COPY --chown=runner:runner src/features/actions/ ./src/features/actions/
+# Runner code is owned by root:root and read-only so untrusted workflow steps
+# cannot modify the step server or entrypoint.
+COPY --chown=root:root containers/runner/ ./containers/runner/
+COPY --chown=root:root src/features/actions/ ./src/features/actions/
 
-RUN chmod +x ./containers/runner/start.sh
+RUN chmod -R a-w ./containers/runner ./src/features/actions \
+    && chmod 0555 ./containers/runner/start.sh
 
 USER runner
-ENV PORT=8080 RUNNER_WORKSPACE=/work
+ENV PORT=8080 RUNNER_WORKSPACE=/work RUNNER_SINGLE_JOB=1
 EXPOSE 8080
 
 ENTRYPOINT ["/app/containers/runner/start.sh"]

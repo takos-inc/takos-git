@@ -3,8 +3,8 @@
   "files": [
     {
       "path": "worker.js",
-      "url": "https://raw.githubusercontent.com/takos-inc/takos-git/7f9a44e9a8e5c8082464598390b17a65f54d085a/deploy/takoform-edge-v2/artifacts/worker.js",
-      "sha256": "ef8c1d6b96499c051da13baef6233dd3009907bed8cfb54c30afcc50c125ea49",
+      "url": "https://raw.githubusercontent.com/takos-inc/takos-git/79c953d614701d889a0d3f5f1fd597b0275f5b37/deploy/takoform-edge-v2/artifacts/worker.js",
+      "sha256": "26031c1800fda4350f11e13eb2d864d1adae16af0af99d96f418648e6e380c50",
       "moduleType": "esm"
     }
   ]

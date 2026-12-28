@@ -47,6 +47,8 @@ export interface MergeProtectionContext {
   readonly mergeBaseSha: string | null;
   readonly authorId: string | null;
   readonly actorId: string;
+  /** True when the caller is attempting server-side `/resolve` directly onto `baseRef`. */
+  readonly directResolution?: boolean;
 }
 
 /**
@@ -86,7 +88,14 @@ export async function evaluateMergeProtection(
   let reviewRows: ReviewVerdictRow[] = [];
   if (needReviews) {
     try {
-      reviewRows = await loadReviewVerdicts(db, prId);
+      const allReviewRows = await loadReviewVerdicts(db, prId);
+      const reviewerIds = allReviewRows.flatMap((row) =>
+        row.reviewer_id ? [row.reviewer_id] : [],
+      );
+      const eligible = await eligibleReviewerIds(db, repoId, reviewerIds);
+      reviewRows = allReviewRows.filter(
+        (row) => row.reviewer_id !== null && eligible.has(row.reviewer_id),
+      );
     } catch {
       return {
         ok: false,
@@ -121,6 +130,26 @@ export async function evaluateMergeProtection(
       }
     }
 
+    const contexts = parseContexts(rule.required_status_checks);
+
+    // Server-side conflict resolution writes new, unreviewed/untested file bytes
+    // directly into a merge commit on baseRef. Refuse it whenever the protected
+    // branch requires reviews, CODEOWNERS approval, or status checks so changes
+    // must land on headRef and pass full protection evaluation first.
+    if (
+      context.directResolution &&
+      (rule.required_reviews > 0 ||
+        rule.require_code_owner === 1 ||
+        contexts.length > 0)
+    ) {
+      return {
+        ok: false,
+        code: "protected_resolution_disallowed",
+        message:
+          "Direct server-side conflict resolution is not allowed when branch protection requires reviews, code owners, or status checks. Resolve conflicts on the head branch instead.",
+      };
+    }
+
     if (rule.required_reviews > 0 || rule.require_code_owner === 1) {
       const verdicts = latestReviewVerdicts(
         reviewRows,
@@ -149,6 +178,7 @@ export async function evaluateMergeProtection(
       if (rule.require_code_owner === 1) {
         const owners = await evaluateCodeOwners(
           db,
+          repoId,
           context,
           headSha,
           verdicts.approvedReviewerIds,
@@ -157,7 +187,6 @@ export async function evaluateMergeProtection(
       }
     }
 
-    const contexts = parseContexts(rule.required_status_checks);
     if (contexts.length > 0) {
       const missing = await unsatisfiedContexts(db, repoId, headSha, contexts);
       if (missing.length > 0) {
@@ -202,6 +231,81 @@ async function loadReviewVerdicts(
       ORDER BY created_at ASC, id ASC`,
     [prId],
   );
+}
+
+/**
+ * Resolve which reviewer principals CURRENTLY hold at least `writer` role on
+ * `repoId` (personal user repo owner, org admin, direct writer+ collaborator,
+ * or writer+ team grant). Read-only users (visibility floor or reader grant)
+ * and revoked collaborators are excluded so their reviews stay advisory.
+ */
+async function eligibleReviewerIds(
+  db: DbClient,
+  repoId: string,
+  reviewerIds: readonly string[],
+): Promise<ReadonlySet<string>> {
+  const distinct = [...new Set(reviewerIds)];
+  if (distinct.length === 0) return new Set();
+
+  const repo = await db.queryOne<{
+    owner_id: string;
+    owner_type: string;
+    owner_principal_id: string | null;
+  }>(
+    `SELECT r.owner_id, o.type AS owner_type, o.principal_id AS owner_principal_id
+       FROM repositories r
+       JOIN owners o ON o.id = r.owner_id
+      WHERE r.id = ? AND r.lifecycle_state = 'active'
+      LIMIT 1`,
+    [repoId],
+  );
+  if (!repo) {
+    throw new Error("repository metadata is unreadable for reviewer eligibility");
+  }
+
+  const eligible = new Set<string>();
+  if (
+    repo.owner_type === "user" &&
+    repo.owner_principal_id &&
+    distinct.includes(repo.owner_principal_id)
+  ) {
+    eligible.add(repo.owner_principal_id);
+  }
+
+  for (const chunk of chunkForD1In(distinct)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    if (repo.owner_type === "org") {
+      const admins = await db.query<{ principal_id: string }>(
+        `SELECT principal_id
+           FROM org_memberships
+          WHERE owner_id = ? AND role = 'admin'
+            AND principal_id IN (${placeholders})`,
+        [repo.owner_id, ...chunk],
+      );
+      for (const row of admins) eligible.add(row.principal_id);
+    }
+
+    const collabs = await db.query<{ principal_id: string }>(
+      `SELECT principal_id
+         FROM repo_collaborators
+        WHERE repo_id = ? AND role IN ('writer', 'maintainer', 'owner')
+          AND principal_id IN (${placeholders})`,
+      [repoId, ...chunk],
+    );
+    for (const row of collabs) eligible.add(row.principal_id);
+
+    const teamGrants = await db.query<{ principal_id: string }>(
+      `SELECT DISTINCT tm.principal_id
+         FROM team_repo_access tra
+         JOIN team_members tm ON tm.team_id = tra.team_id
+        WHERE tra.repo_id = ? AND tra.role IN ('writer', 'maintainer', 'owner')
+          AND tm.principal_id IN (${placeholders})`,
+      [repoId, ...chunk],
+    );
+    for (const row of teamGrants) eligible.add(row.principal_id);
+  }
+
+  return eligible;
 }
 
 /**
@@ -347,6 +451,7 @@ function ownersForPath(
 
 async function approvedOwnerAliases(
   db: DbClient,
+  repoId: string,
   reviewerIds: ReadonlySet<string>,
 ): Promise<{ subjects: ReadonlySet<string>; aliases: ReadonlySet<string> }> {
   if (reviewerIds.size === 0) {
@@ -362,19 +467,26 @@ async function approvedOwnerAliases(
       subject: string;
       login: string | null;
     }>(
-      `SELECT p.id, p.subject, o.login
+      `SELECT p.id, p.subject,
+              (SELECT o.login
+                 FROM owners o
+                WHERE o.principal_id = p.id AND o.type = 'user'
+                ORDER BY o.created_at ASC, o.id ASC
+                LIMIT 1) AS login
          FROM principals p
-         LEFT JOIN owners o ON o.principal_id = p.id AND o.type = 'user'
         WHERE p.id IN (${placeholders})`,
       chunk,
     );
     const teams = await db.query<{ principal_id: string; alias: string }>(
-      `SELECT tm.principal_id, o.login || '/' || t.slug AS alias
+      `SELECT DISTINCT tm.principal_id, o.login || '/' || t.slug AS alias
          FROM team_members tm
+         JOIN team_repo_access tra ON tra.team_id = tm.team_id
          JOIN teams t ON t.id = tm.team_id
          JOIN owners o ON o.id = t.owner_id
-        WHERE tm.principal_id IN (${placeholders})`,
-      chunk,
+        WHERE tra.repo_id = ?
+          AND tra.role IN ('writer', 'maintainer', 'owner')
+          AND tm.principal_id IN (${placeholders})`,
+      [repoId, ...chunk],
     );
     for (const principal of principals) {
       subjects.add(principal.subject);
@@ -387,6 +499,7 @@ async function approvedOwnerAliases(
 
 async function evaluateCodeOwners(
   db: DbClient,
+  repoId: string,
   context: MergeProtectionContext,
   headSha: string,
   approvedReviewerIds: ReadonlySet<string>,
@@ -421,7 +534,7 @@ async function evaluateCodeOwners(
       paths.add(entry.path);
       if (entry.oldPath) paths.add(entry.oldPath);
     }
-    const identities = await approvedOwnerAliases(db, approvedReviewerIds);
+    const identities = await approvedOwnerAliases(db, repoId, approvedReviewerIds);
     const missing: string[] = [];
     for (const path of paths) {
       const owners = ownersForPath(rules, path);
