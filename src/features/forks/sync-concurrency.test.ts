@@ -14,7 +14,7 @@ import { registerForkRoutes } from "./routes.ts";
 const FORK = "devuser/web";
 const FORK_REFS = `git/v2/refs/${FORK}.json`;
 const userInfo = interfaceUserInfoFetch({
-  taksrv_fork_read: { subject: "fork-writer", scope: SCOPES.hostingRead },
+  taksrv_fork_read: { subject: "fork-writer", scope: SCOPES.hostingWrite },
   taksrv_fork_write: { subject: "fork-writer", scope: SCOPES.smartHttpWrite },
 });
 

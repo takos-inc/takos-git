@@ -180,42 +180,49 @@ describe("smart-HTTP per-repo ACL", () => {
     );
   });
 
-  test("protected branch rejects a writer's direct push BEFORE the R2 CAS", async () => {
-    const { handle, commitSha } = await seedPrivateRepo();
-    const repoRow = await handle.db.queryOne<{ id: string }>(
-      `SELECT id FROM repositories WHERE storage_key = ?`,
-      ["acme/secret"],
-    );
-    // require_reviews > 0 on main ⇒ direct push must go through a PR, not the wire.
-    await handle.db.run(
-      `INSERT INTO branch_protection_rules (id, repo_id, pattern, required_reviews, enforce_admins, created_at, updated_at)
-       VALUES (?, ?, 'main', 1, 0, ?, ?)`,
-      [handle.db.id(), repoRow!.id, handle.db.now(), handle.db.now()],
-    );
+  for (const [name, field, value] of [
+    ["reviews", "required_reviews", "1"],
+    ["CODEOWNERS", "require_code_owner", "1"],
+    ["status checks", "required_status_checks", "'[\"ci/build\"]'"],
+    ["strict checks", "strict_status_checks", "1"],
+  ] as const) {
+    test(`protected branch ${name} rejects a writer's direct push BEFORE the R2 CAS`, async () => {
+      const { handle, commitSha } = await seedPrivateRepo();
+      const repoRow = await handle.db.queryOne<{ id: string }>(
+        `SELECT id FROM repositories WHERE storage_key = ?`,
+        ["acme/secret"],
+      );
+      // A PR-only requirement on main must reject the direct Git wire update.
+      await handle.db.run(
+        `INSERT INTO branch_protection_rules (id, repo_id, pattern, ${field}, enforce_admins, created_at, updated_at)
+         VALUES (?, ?, 'main', ${value}, 1, ?, ?)`,
+        [handle.db.id(), repoRow!.id, handle.db.now(), handle.db.now()],
+      );
 
-    const newSha = "b".repeat(40);
-    const protectedPush = concatBytes(
-      pktLineString(
-        `${commitSha} ${newSha} refs/heads/main\0report-status\n`,
-      ),
-      PKT_FLUSH,
-    );
-    const res = await worker.fetch(
-      gitReq(
-        "/git/acme/secret.git/git-receive-pack",
-        "taksrv_writer_w",
-        protectedPush,
-      ),
-      handle.env,
-    );
-    expect(res.status).toBe(200); // smart-HTTP reports failures in-band
-    const body = await res.text();
-    expect(body).toContain("protected ref: refs/heads/main");
+      const newSha = "b".repeat(40);
+      const protectedPush = concatBytes(
+        pktLineString(
+          `${commitSha} ${newSha} refs/heads/main\0report-status\n`,
+        ),
+        PKT_FLUSH,
+      );
+      const res = await worker.fetch(
+        gitReq(
+          "/git/acme/secret.git/git-receive-pack",
+          "taksrv_writer_w",
+          protectedPush,
+        ),
+        handle.env,
+      );
+      expect(res.status).toBe(200); // smart-HTTP reports failures in-band
+      const body = await res.text();
+      expect(body).toContain("protected ref: refs/heads/main");
 
-    // The refs-doc was never advanced — main still points at the seeded commit.
-    const refs = await worker.fetch(gitReq(UPLOAD_REFS, "taksrv_reader"), handle.env);
-    expect(await refs.text()).toContain(commitSha);
-  });
+      // The refs-doc was never advanced — main still points at the seeded commit.
+      const refs = await worker.fetch(gitReq(UPLOAD_REFS, "taksrv_reader"), handle.env);
+      expect(await refs.text()).toContain(commitSha);
+    });
+  }
 
   test("protected branch deletion is denied unless allow_deletions is enabled", async () => {
     const { handle, commitSha } = await seedPrivateRepo();

@@ -58,6 +58,9 @@ async function seedRule(
   fields: Partial<{
     pattern: string;
     required_reviews: number;
+    require_code_owner: number;
+    required_status_checks: string | null;
+    strict_status_checks: number;
     restrict_push: number;
     push_allowlist: string | null;
     enforce_admins: number;
@@ -66,13 +69,18 @@ async function seedRule(
   const now = db.now();
   await db.run(
     `INSERT INTO branch_protection_rules
-       (id, repo_id, pattern, required_reviews, restrict_push, push_allowlist, enforce_admins, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, repo_id, pattern, required_reviews, require_code_owner,
+        required_status_checks, strict_status_checks, restrict_push,
+        push_allowlist, enforce_admins, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       db.id(),
       repoId,
       fields.pattern ?? "main",
       fields.required_reviews ?? 0,
+      fields.require_code_owner ?? 0,
+      fields.required_status_checks ?? null,
+      fields.strict_status_checks ?? 0,
       fields.restrict_push ?? 0,
       fields.push_allowlist ?? null,
       fields.enforce_admins ?? 0,
@@ -206,6 +214,25 @@ describe("checkBranchProtection enforcement (via authorizeRepo)", () => {
     });
     expect(ok).toMatchObject({ allow: true });
   });
+
+  for (const [name, fields] of [
+    ["CODEOWNERS", { require_code_owner: 1 }],
+    ["required checks", { required_status_checks: '["ci/build"]' }],
+    ["strict checks", { strict_status_checks: 1 }],
+  ] as const) {
+    test(`${name} requires a PR for direct writes but leaves other branches writable`, async () => {
+      const { db, repo, alice } = await setup();
+      await seedRule(db, repo.id, { ...fields, enforce_admins: 1 });
+      for (const ref of ["main", "refs/heads/main"]) {
+        expect(await authorizeRepo(db, browserCtx(alice), "alice", "web", "contents.write", { ref }))
+          .toMatchObject({ allow: false, reason: "protected_ref" });
+      }
+      expect(await authorizeRepo(db, browserCtx(alice), "alice", "web", "contents.write", { ref: "dev" }))
+        .toMatchObject({ allow: true });
+      expect(await authorizeRepo(db, browserCtx(alice), "alice", "web", "pulls.merge", { ref: "main" }))
+        .toMatchObject({ allow: true });
+    });
+  }
 
   test("admins bypass a rule unless enforce_admins is set", async () => {
     const { db, repo, alice } = await setup();

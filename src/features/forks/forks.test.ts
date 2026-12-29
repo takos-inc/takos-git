@@ -31,8 +31,9 @@ import { setForkEventSink, type ForkEvent } from "./events.ts";
 
 const TOKENS = {
   taksrv_dev_read: { subject: "svc-dev", scope: SCOPES.hostingRead },
+  taksrv_dev_hosting_write: { subject: "svc-dev", scope: SCOPES.hostingWrite },
   taksrv_dev_write: { subject: "svc-dev", scope: SCOPES.smartHttpWrite },
-  taksrv_outsider: { subject: "svc-outsider", scope: SCOPES.hostingRead },
+  taksrv_outsider: { subject: "svc-outsider", scope: SCOPES.hostingWrite },
 } as const;
 
 function fetcher(): OAuthFetch {
@@ -101,7 +102,7 @@ async function forkWebInto(
     "POST",
     `/api/v1/repos/${ownerLogin}/${repoName}/forks`,
     { owner: "devuser" },
-    "taksrv_dev_read",
+    "taksrv_dev_hosting_write",
   );
   return (await dispatch(registry, env, req)) as Response;
 }
@@ -166,6 +167,17 @@ describe("fork create", () => {
     const req = jsonRequest("POST", "/api/v1/repos/acme/web/forks", { owner: "devuser" });
     const res = (await dispatch(registry, env, req)) as Response;
     expect(res.status).toBe(401);
+  });
+
+  it("rejects a read-scope fork before creating a namespace or copying objects", async () => {
+    const { registry, env, handle } = harness();
+    await seedFullRepo(handle, { ownerLogin: "acme", name: "web", visibility: "public" });
+    const before = [...handle.bucket.store.keys()];
+    const req = jsonRequest("POST", "/api/v1/repos/acme/web/forks", { owner: "devuser" }, "taksrv_dev_read");
+    const res = (await dispatch(registry, env, req)) as Response;
+    expect(res.status).toBe(401);
+    expect(await handle.db.queryOne("SELECT id FROM owners WHERE login = 'devuser'")).toBeNull();
+    expect([...handle.bucket.store.keys()]).toEqual(before);
   });
 
   it("does not copy source objects unreachable from advertised refs", async () => {
@@ -340,6 +352,27 @@ describe("sync with upstream (fast-forward only)", () => {
       [forkRow!.id],
     );
     expect(synced?.last_synced_at).not.toBeNull();
+  });
+
+  it("does not advance a protected fork through sync when PR checks are required", async () => {
+    const { registry, env, db, baseSha } = await seededFork();
+    const upstreamTip = await advanceBranch(env, "acme/web", "main", baseSha, "README.md", "v2");
+    const fork = await getRepoByOwnerName(db, "devuser", "web");
+    await db.run(
+      `INSERT INTO branch_protection_rules
+         (id, repo_id, pattern, require_code_owner, required_status_checks,
+          strict_status_checks, enforce_admins, created_at, updated_at)
+       VALUES (?, ?, 'main', 1, '["ci/build"]', 1, 1, ?, ?)`,
+      [db.id(), fork!.id, db.now(), db.now()],
+    );
+    const req = jsonRequest("POST", "/api/v1/repos/devuser/web/sync", { branch: "main" }, "taksrv_dev_write");
+    const res = (await dispatch(registry, env, req)) as Response;
+    expect(res.status).toBe(403);
+    expect((await res.json() as { error: { code: string } }).error.code).toBe("protected_ref");
+    expect((await readRepoRefs(env.BUCKET, "devuser/web")).refs.find((ref) => ref.name === "refs/heads/main")?.sha)
+      .toBe(baseSha);
+    expect((await readRepoRefs(env.BUCKET, "acme/web")).refs.find((ref) => ref.name === "refs/heads/main")?.sha)
+      .toBe(upstreamTip);
   });
 
   it("refuses a non-fast-forward (diverged) sync", async () => {

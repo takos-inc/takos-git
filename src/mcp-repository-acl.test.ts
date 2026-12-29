@@ -226,15 +226,16 @@ test("MCP Interface principal is fenced by repo ACL and owner namespace", async 
   expect(aliceDeleted.deleted).toBe(true);
 });
 
-// Metadata-disabled installs intentionally retain the documented scope-only mode.
-test("R2-only Interface MCP retains its four repository lifecycle tools", async () => {
+// Metadata-disabled installs cannot establish repository ownership for deletion.
+test("R2-only Interface MCP keeps read/create but denies deletion", async () => {
   const handle = makeEnv();
   const env = { ...handle.env, DB: undefined };
   expect((await call(env, "taksrv_bob_mcp", "git_repo_create", { repo: "scope-only/fixture" })).repo).toBe("scope-only/fixture");
   expect((await call(env, "taksrv_bob_mcp", "git_repo_list", {})).repos).toContain("scope-only/fixture");
   expect((await call(env, "taksrv_bob_mcp", "git_repo_info", { repo: "scope-only/fixture" })).repo).toBe("scope-only/fixture");
-  expect((await call(env, "taksrv_bob_mcp", "git_repo_delete", { repo: "scope-only/fixture" })).deleted).toBe(true);
-  expect((await call(env, "taksrv_bob_mcp", "git_repo_list", {})).repos).not.toContain("scope-only/fixture");
+  const deletion = await worker.fetch(mcpRequest("taksrv_bob_mcp", "git_repo_delete", { repo: "scope-only/fixture" }), env);
+  expect((await deletion.json() as { error?: { message: string } }).error?.message).toBe("repository owner authorization required");
+  expect((await call(env, "taksrv_bob_mcp", "git_repo_list", {})).repos).toContain("scope-only/fixture");
 });
 
 async function privateRepo() {
@@ -287,6 +288,21 @@ test("a repository reader can inspect but cannot administer the private reposito
   await denied(handle.env, "taksrv_bob_mcp", "git_repo_delete", { repo: "alice/secret" }, "not_found");
   await handle.db.run("DELETE FROM repo_collaborators WHERE repo_id = ? AND principal_id = ?", [repo.repoId, bob.id]);
   await denied(handle.env, "taksrv_bob_mcp", "git_repo_info", { repo: "alice/secret" }, "not_found");
+});
+
+test("a maintainer cannot delete a repository through MCP", async () => {
+  const { handle, repo } = await privateRepo();
+  const bob = await upsertPrincipal(handle.db, {
+    issuer: TEST_ISSUER, subject: "bob", kind: "service_account", bindingId: "binding_bob_mcp",
+  });
+  await handle.db.run(
+    "INSERT INTO repo_collaborators (repo_id, principal_id, role, created_at) VALUES (?, ?, 'maintainer', ?)",
+    [repo.repoId, bob.id, handle.db.now()],
+  );
+  await denied(handle.env, "taksrv_bob_mcp", "git_repo_delete", { repo: "alice/secret" }, "forbidden");
+  expect(await handle.db.queryOne("SELECT lifecycle_state FROM repositories WHERE id = ?", [repo.repoId]))
+    .toEqual({ lifecycle_state: "active" });
+  expect(await handle.bucket.get("git/v2/refs/alice/secret.json")).not.toBeNull();
 });
 
 test("organization creation requires org admin and keeps members scoped", async () => {

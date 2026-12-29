@@ -14,7 +14,7 @@ import { registerForkRoutes } from "./routes.ts";
 const SOURCE = "upstream/web", FORK = "devuser/web";
 const signature = { name: "Fixture", email: "fixture@example.test", timestamp: 1_700_000_000, tzOffset: "+0000" };
 const userInfo = interfaceUserInfoFetch({
-  taksrv_fork_snapshot: { subject: "fork-snapshot-reader", scope: SCOPES.hostingRead },
+  taksrv_fork_snapshot: { subject: "fork-snapshot-reader", scope: SCOPES.hostingWrite },
 });
 
 async function fixture() {

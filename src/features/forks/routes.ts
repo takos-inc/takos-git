@@ -7,9 +7,9 @@
  * Browser mutations pass `csrfGuard`.
  *
  * Action mapping (no new `RepoAction` invented):
- *  - POST   .../forks              → contents.read on the SOURCE (you fork what
- *                                    you can read); the target namespace is
- *                                    authorized separately as a repo create.
+ *  - POST   .../forks              → hosting.write credential, contents.read on
+ *                                    the SOURCE (you fork what you can read);
+ *                                    target namespace separately authorized.
  *  - GET    .../forks              → contents.read (list a repo's fork children)
  *  - GET    .../network            → contents.read (the whole fork network)
  *  - POST   .../sync               → contents.write on the FORK (advances a ref;
@@ -199,10 +199,10 @@ async function readable(
 
 /** `POST /api/v1/repos/:owner/:repo/forks` — fork into the caller's namespace. */
 const createForkHandler: Route["handler"] = async (ctx) => {
-  // The fork authorizes as a READ of the source (you fork what you can read).
+  // The fork requires a mutating credential and READ access to the source.
   // The write — creating a new repo — is authorized against the TARGET namespace
   // by `authorizeTargetOwner`, exactly like repo-create, not by a source scope.
-  const access = await requireRepoAccess(ctx, "contents.read", SCOPES.hostingRead);
+  const access = await requireRepoAccess(ctx, "forks.create", SCOPES.hostingWrite);
   if (access instanceof Response) return access;
   const csrf = csrfGuard(ctx, access.auth);
   if (csrf) return csrf;

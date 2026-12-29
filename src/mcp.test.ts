@@ -74,7 +74,7 @@ describe("takos-git MCP", () => {
       .toBe(true);
   });
 
-  test("explicit standalone publication secret can create, inspect, list, and delete repos", async () => {
+  test("explicit standalone publication secret can create, inspect, and list repos but cannot prove deletion ownership", async () => {
     const target = env();
     const created = await call(target, MCP_TOKEN, "git_repo_create", { repo: "acme/widgets" });
     expect((created.result as { structuredContent: { repo: string } }).structuredContent.repo)
@@ -88,12 +88,11 @@ describe("takos-git MCP", () => {
     expect((listed.result as { structuredContent: { repos: string[] } }).structuredContent.repos)
       .toEqual(["acme/widgets"]);
 
-    const deleted = await call(target, MCP_TOKEN, "git_repo_delete", { repo: "acme/widgets" });
-    expect((deleted.result as { structuredContent: { deleted: boolean } }).structuredContent.deleted)
-      .toBe(true);
+    const denied = await call(target, MCP_TOKEN, "git_repo_delete", { repo: "acme/widgets" });
+    expect((denied.error as { message: string }).message).toBe("repository owner authorization required");
   });
 
-  test("with the metadata plane, git_repo_delete quarantines the D1 generation", async () => {
+  test("a capsule publication secret cannot delete even with the metadata plane", async () => {
     const fake = createFakeD1(migrationSql);
     const target: Env = {
       BUCKET: new MemoryBucket(),
@@ -107,7 +106,8 @@ describe("takos-git MCP", () => {
     );
     expect(created?.storage_key).toBe("acme/widgets");
 
-    await call(target, MCP_TOKEN, "git_repo_delete", { repo: "acme/widgets" });
+    const denied = await call(target, MCP_TOKEN, "git_repo_delete", { repo: "acme/widgets" });
+    expect((denied.error as { message: string }).message).toBe("repository owner authorization required");
     const deleting = await db.queryOne<{
       storage_key: string;
       lifecycle_state: string;
@@ -117,7 +117,7 @@ describe("takos-git MCP", () => {
     );
     expect(deleting).toEqual({
       storage_key: "acme/widgets",
-      lifecycle_state: "deleting",
+      lifecycle_state: "active",
     });
   });
 

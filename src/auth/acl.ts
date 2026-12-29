@@ -191,6 +191,9 @@ export async function effectiveRole(
 interface ProtectionRuleRow {
   pattern: string;
   required_reviews: number;
+  require_code_owner: number;
+  required_status_checks: string | null;
+  strict_status_checks: number;
   restrict_push: number;
   push_allowlist: string | null;
   enforce_admins: number;
@@ -242,8 +245,9 @@ interface BranchProtectionDecision {
  * satisfy returns `false` (→ `protected_ref`). It only ever ADDS denials, never
  * grants access (repo role + scope already gate the write).
  *
- * - `contents.write` (direct push): restrict-push allowlist is enforced; a rule
- *   that requires reviews refuses the direct push (changes must land via a PR).
+ * - `contents.write` (direct push and fork sync): restrict-push allowlist is
+ *   enforced; review, CODEOWNERS and check requirements require a PR because
+ *   this path has no reviewed PR or verified merge snapshot.
  * - `pulls.merge`: restrict-push allowlist is enforced and a matched rule raises
  *   the floor to `maintainer`; required approvals/status checks are verified by
  *   the merge handler (Phase 3b) against `pr_reviews`/`commit_statuses` before the
@@ -278,7 +282,9 @@ async function checkBranchProtection(
   let rules: ProtectionRuleRow[];
   try {
     rules = await db.query<ProtectionRuleRow>(
-      `SELECT pattern, required_reviews, restrict_push, push_allowlist,
+      `SELECT pattern, required_reviews, require_code_owner,
+              required_status_checks, strict_status_checks,
+              restrict_push, push_allowlist,
               enforce_admins, allow_force_push, allow_deletions
          FROM branch_protection_rules WHERE repo_id = ?`,
       [repo.id],
@@ -307,7 +313,12 @@ async function checkBranchProtection(
       }
     }
     if (action === "contents.write" && !deleting) {
-      if (rule.required_reviews > 0) {
+      if (
+        rule.required_reviews > 0 ||
+        rule.require_code_owner === 1 ||
+        rule.required_status_checks !== null && rule.required_status_checks !== "[]" ||
+        rule.strict_status_checks === 1
+      ) {
         return { allow: false, allowNonFastForward: false };
       }
     } else if (action === "pulls.merge") {

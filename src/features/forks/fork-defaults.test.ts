@@ -10,7 +10,8 @@ import { registerForkRoutes } from "./routes.ts";
 
 const ROOT = "upstream/web", FORK = "devuser/web";
 const userInfo = interfaceUserInfoFetch({
-  taksrv_fork_defaults: { subject: "fork-defaults-owner", scope: SCOPES.hostingRead },
+  taksrv_fork_defaults: { subject: "fork-defaults-owner", scope: SCOPES.hostingWrite },
+  taksrv_fork_defaults_read: { subject: "fork-defaults-owner", scope: SCOPES.hostingRead },
   taksrv_fork_outsider: { subject: "fork-defaults-outsider", scope: SCOPES.hostingRead },
 });
 
@@ -24,7 +25,7 @@ async function fixture() {
   });
   // Model a retained advisory projection, not a newly acknowledged setting.
   await handle.db.run("UPDATE repositories SET default_branch = 'missing' WHERE id = ?", [source.repoId]);
-  const request = async (method: string, path: string, body?: unknown, token = "taksrv_fork_defaults") => {
+  const request = async (method: string, path: string, body?: unknown, token = method === "GET" ? "taksrv_fork_defaults_read" : "taksrv_fork_defaults") => {
     const response = await registry.handle({ request: jsonRequest(method, path, body, token), env: handle.env, interfaceUserInfoFetch: userInfo });
     if (!response) throw Error("missing repository route");
     return response;

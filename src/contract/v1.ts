@@ -158,6 +158,7 @@ export interface RepositoryDto {
 export type RepoAction =
   | "contents.read"
   | "contents.write"
+  | "forks.create"
   | "issues.write"
   | "pulls.write"
   | "pulls.merge"
@@ -189,6 +190,8 @@ export type AuthzDecision =
 export const ACTION_REQUIRED_ROLE: Record<RepoAction, Role> = {
   "contents.read": "reader",
   "contents.write": "writer",
+  // A fork mutates the target namespace, never the readable source.
+  "forks.create": "reader",
   "issues.write": "writer",
   "pulls.write": "reader",
   "pulls.merge": "writer",
@@ -200,6 +203,7 @@ export const ACTION_REQUIRED_ROLE: Record<RepoAction, Role> = {
 export const ACTION_REQUIRED_SCOPE: Record<RepoAction, string> = {
   "contents.read": SCOPES.hostingRead,
   "contents.write": SCOPES.smartHttpWrite,
+  "forks.create": SCOPES.hostingWrite,
   "issues.write": SCOPES.hostingWrite,
   "pulls.write": SCOPES.hostingWrite,
   "pulls.merge": SCOPES.hostingWrite,

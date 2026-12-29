@@ -7,7 +7,6 @@ import {
 } from "./interface-oauth-auth.ts";
 import {
   createRepo,
-  deleteRepo,
   isValidRepoName,
   listRepos,
   readRepoRefs,
@@ -403,28 +402,23 @@ const TOOLS: readonly ToolDefinition[] = [
     async call(args, { env, auth, db }) {
       const repo = requireRepo(args);
       const interfaceAuth = await interfacePrincipal(auth, env, db);
-      if (db) {
-        const [owner, name] = repo.split("/");
-        if (interfaceAuth) {
-          const decision = await authorizeRepo(
-            interfaceAuth.db,
-            interfaceContext(interfaceAuth.principal, "repo.admin"),
-            owner as string,
-            name as string,
-            "repo.admin",
-          );
-          if (!decision.allow) throw new Error(decision.reason);
-        }
-        const row = await getRepoRow(db, owner as string, name as string);
-        if (!row) throw new Error("repository not found");
-        const deletion = await deleteRepository(env.BUCKET, db, row);
-        return { repo, deleted: true, ...deletion };
-      }
-      // R2-only installs have no durable relational ledger/scheduler. Keep the
-      // legacy synchronous cleanup path rather than pretending it is queued.
-      const deleted = await deleteRepo(env.BUCKET, repo);
-      if (!deleted) throw new Error("repository not found");
-      return { repo, deleted: true };
+      // Deletion needs a repository owner identity. A capsule token or an
+      // R2-only install cannot prove one, so neither can delete via MCP.
+      if (!db || !interfaceAuth) throw new Error("repository owner authorization required");
+      const [owner, name] = repo.split("/");
+      const decision = await authorizeRepo(
+        interfaceAuth.db,
+        interfaceContext(interfaceAuth.principal, "repo.admin"),
+        owner as string,
+        name as string,
+        "repo.admin",
+      );
+      if (!decision.allow) throw new Error(decision.reason);
+      if (decision.role !== "owner") throw new Error("forbidden");
+      const row = await getRepoRow(db, owner as string, name as string);
+      if (!row) throw new Error("repository not found");
+      const deletion = await deleteRepository(env.BUCKET, db, row);
+      return { repo, deleted: true, ...deletion };
     },
   },
 ];

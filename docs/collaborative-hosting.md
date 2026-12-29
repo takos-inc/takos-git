@@ -46,6 +46,7 @@ Per-repository refs documents with conditional ETag CAS writes remain the atomic
 
 - `PATCH /api/v1/repos/:owner/:repo` updates `defaultBranch` only to a branch present in the current refs document, committing the HEAD change with ETag CAS before updating `DB`. Missing branches return `404 branch_not_found`; CAS collisions return `409 ref_update_conflict` without modifying `DB`.
 - If the refs CAS succeeds and the subsequent `DB` write fails, the API returns `202` with `metadata_pending: true`. Reads prefer the authoritative refs document, and re-submitting the same `PATCH` reconciles `DB`. Lost object-store ACKs are never treated as success; callers inspect current state with a fresh `GET` or clone before retrying.
+- Creating a fork requires read access to the source and permission to create in the target namespace. Interface clients need `source.git.hosting.write`. The operation grants no additional read or push scopes.
 - Initial forks read one source refs snapshot prior to copying objects and clone only objects reachable from that snapshot without copying unreferenced objects or mutating the source repository.
 
 ### Upstream Sync and Concurrent Pushes
