@@ -52,9 +52,8 @@ async function flatten(
 ): Promise<FlatEntry[]> {
   if (!treeSha) return [];
   return flattenTree(store, treeSha, "", {
-    // Symlinks are diffable blobs; keep them rather than throwing so browsing a
-    // repo that contains symlinks does not hard-fail.
-    skipSymlinks: true,
+    // Reviewers and CODEOWNERS see only what this returns: never drop an entry.
+    symlinks: "include",
     ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
     ...(options.maxEntries !== undefined
       ? { maxEntries: options.maxEntries }

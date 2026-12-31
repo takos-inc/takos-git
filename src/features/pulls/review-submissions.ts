@@ -6,7 +6,10 @@ export interface ReviewSubmissionInput { readonly state: string; readonly body: 
 export type ReviewSubmissionResult =
   | { readonly outcome: "created" | "replayed"; readonly review: ReviewDto }
   | { readonly outcome: "conflict" }
+  | { readonly outcome: "base_changed" }
   | { readonly outcome: "deleted" };
+/** Insert guard (params: PR id, reviewed base): a retarget that commits first wins. */
+export const REVIEWED_BASE_IS_CURRENT = "EXISTS (SELECT 1 FROM pull_requests WHERE id=? AND base_ref=?)";
 const intent = (input: ReviewSubmissionInput) => JSON.stringify([input.state, input.body]);
 
 /** Replay original content and head, never a later review mutation or new head. */
@@ -33,13 +36,14 @@ export async function createReviewSubmission(db: DbClient, pr: PullRequestRow, p
   const scope = [pr.issueId, principalId, keyHash];
   const results = await db.batch([
     { sql: `INSERT INTO pr_reviews (id,pr_id,reviewer_id,state,body,commit_sha,submitted_at,created_at)
-        SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM pull_review_submissions WHERE issue_id=? AND principal_id=? AND key_hash=?)`,
-      params: [id, pr.id, principalId, input.state, input.body, commitSha, now, now, ...scope] },
+        SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM pull_review_submissions WHERE issue_id=? AND principal_id=? AND key_hash=?) AND ${REVIEWED_BASE_IS_CURRENT}`,
+      params: [id, pr.id, principalId, input.state, input.body, commitSha, now, now, ...scope, pr.id, pr.baseRef] },
     { sql: `INSERT INTO pull_review_submissions (issue_id,principal_id,key_hash,request_hash,pr_id,review_id,commit_sha,created_at)
-        VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(issue_id,principal_id,key_hash) DO NOTHING`,
-      params: [...scope, await submissionHash(intent(input)), pr.id, id, commitSha, now] },
+        SELECT ?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM pr_reviews WHERE id=?) ON CONFLICT(issue_id,principal_id,key_hash) DO NOTHING`,
+      params: [...scope, await submissionHash(intent(input)), pr.id, id, commitSha, now, id] },
   ]);
   const result = await getReviewSubmission(db, pr, principalId, key, input);
-  if (!result) throw new Error("Missing committed review submission receipt");
+  // No receipt for this key means the guarded insert refused the old base.
+  if (!result) return { outcome: "base_changed" };
   return result.outcome === "replayed" && results[0]?.meta.changes === 1 ? { ...result, outcome: "created" } : result;
 }

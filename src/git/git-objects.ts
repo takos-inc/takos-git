@@ -33,6 +33,7 @@ export const FILE_MODES = {
   REGULAR_FILE: "100644",
   EXECUTABLE: "100755",
   SYMLINK: "120000",
+  GITLINK: "160000",
   DIRECTORY: "040000",
 } as const;
 

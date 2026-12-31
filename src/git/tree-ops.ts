@@ -223,11 +223,19 @@ export async function flattenTree(
   bucket: ObjectStoreBinding,
   treeSha: string,
   basePath = "",
-  options?: { maxDepth?: number; maxEntries?: number; skipSymlinks?: boolean },
+  options?: {
+    maxDepth?: number;
+    maxEntries?: number;
+    /**
+     * Symlinks are refused unless the caller decides: "include" when paths are
+     * compared or reviewed, "skip" when files are materialized.
+     */
+    symlinks?: "error" | "include" | "skip";
+  },
 ): Promise<Array<{ path: string; sha: string; mode: string }>> {
   const maxDepth = options?.maxDepth ?? DEFAULT_MAX_FLATTEN_DEPTH;
   const maxEntries = options?.maxEntries ?? DEFAULT_MAX_FLATTEN_ENTRIES;
-  const skipSymlinks = options?.skipSymlinks ?? false;
+  const symlinks = options?.symlinks ?? "error";
 
   const files: Array<{ path: string; sha: string; mode: string }> = [];
   const counters = { entries: 0 };
@@ -274,8 +282,8 @@ export async function flattenTree(
       if (isDir) {
         await walk(entry.sha, fullPath, depth + 1);
       } else {
-        if (entry.mode === FILE_MODES.SYMLINK) {
-          if (skipSymlinks) continue;
+        if (entry.mode === FILE_MODES.SYMLINK && symlinks !== "include") {
+          if (symlinks === "skip") continue;
           throw new Error(
             `Symlink blob entries are not supported: ${fullPath}`,
           );

@@ -149,6 +149,8 @@ export interface FileDiff {
   readonly path: string;
   readonly oldPath?: string | null;
   readonly status: FileDiffStatus;
+  readonly oldMode?: string;
+  readonly newMode?: string;
   readonly additions: number;
   readonly deletions: number;
   readonly binary: boolean;

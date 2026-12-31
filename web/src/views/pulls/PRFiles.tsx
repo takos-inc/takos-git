@@ -49,7 +49,7 @@ import type { PrFile } from "./types.ts";
 import { principalName } from "./shared.tsx";
 import { ReviewForm } from "./ReviewForm.tsx";
 import { useSubmissionScope } from "../../lib/submission-scope.ts";
-import { diffHunkHeader, reviewLineTarget as addTarget } from "../../lib/diff-lines.ts";
+import { diffHunkHeader, fileModeNote, reviewLineTarget as addTarget } from "../../lib/diff-lines.ts";
 import { createInlineCommentSubmission, type InlineCommentTarget } from "./inline-comment-submission.ts";
 
 const STATUS_TONE: Record<string, string> = {
@@ -308,6 +308,7 @@ function FileBlock(props: {
             <span class="text-subtle">{props.file.oldPath} → </span>
           </Show>
           {props.file.path}
+          <Show when={fileModeNote(props.file)}>{(note) => <span class="text-attention"> ({note()})</span>}</Show>
         </span>
         <Show when={props.comments.length > 0}>
           <span class="flex shrink-0 items-center gap-1 text-xs text-muted">
@@ -449,6 +450,7 @@ export function PRFiles(props: {
                 repo={target.repo}
                 number={target.number}
                 headSha={diff()?.headSha ?? ""}
+                baseRef={diff()?.base ?? ""}
                 allowNew={props.pr.state === "open"}
                 recovery={{ storage: () => sessionStorage, scope: target.scope, repositoryId: target.repositoryId, issueId: target.issueId }}
                 onSubmitted={({ keepOpen }) => { if (!keepOpen) setShowReview(false); }}

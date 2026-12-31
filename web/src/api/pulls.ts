@@ -105,7 +105,7 @@ export const pullsApi = {
   },
 
   /** An old Worker must refuse this route rather than ignore its recovery key. */
-  submitReview(owner: string, repo: string, number: number, input: SubmissionContext & { state: "approved" | "changes_requested" | "commented"; body?: string; commitSha?: string }, idempotencyKey: string): Promise<{ review: ReviewDto }> {
+  submitReview(owner: string, repo: string, number: number, input: SubmissionContext & { state: "approved" | "changes_requested" | "commented"; body?: string; commitSha?: string; baseRef?: string }, idempotencyKey: string): Promise<{ review: ReviewDto }> {
     return api.post(`${repoPath(owner, repo)}/pulls/${number}/reviews/submissions`, input, undefined, { idempotencyKey });
   },
 

@@ -13,6 +13,7 @@ export function ReviewForm(props: {
   repo: string;
   number: number;
   headSha: string;
+  baseRef: string;
   allowNew?: boolean;
   recovery: ReviewJournalOptions | null;
   onSubmitted: (ack: ReviewAcknowledgment) => void;
@@ -20,7 +21,7 @@ export function ReviewForm(props: {
 }): JSX.Element {
   const toast = useToast();
   const flow = createReviewSubmission({
-    target: () => ({ owner: props.owner, repo: props.repo, number: props.number, headSha: props.headSha }),
+    target: () => ({ owner: props.owner, repo: props.repo, number: props.number, headSha: props.headSha, baseRef: props.baseRef }),
     recovery: props.recovery,
     allowNew: () => props.allowNew !== false,
     onSubmitted: (ack) => props.onSubmitted(ack),

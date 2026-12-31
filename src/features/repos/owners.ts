@@ -46,6 +46,15 @@ export class OwnerConflictError extends Error {
   }
 }
 
+/**
+ * CODEOWNERS and collaborator grants name people by their verified subject, so a
+ * self-chosen login must not spell someone else's. Takosumi Accounts subjects are
+ * recognizable and refused even before their holder first signs in.
+ */
+function looksLikeAnotherSubject(login: string, principal: Principal): boolean {
+  return /^tsub_/iu.test(login) && login.toLowerCase() !== principal.subject.toLowerCase();
+}
+
 /** A login is one path segment (mirrors the R2 repo-name segment grammar). */
 export function isValidOwnerLogin(login: string): boolean {
   return /^[a-zA-Z0-9._-]+$/u.test(login) && !login.includes("..");
@@ -83,7 +92,8 @@ export async function resolveOwner(
  * returns the existing row when it already belongs to this principal, claims the
  * login when it is free AND the principal does not already own another `user`
  * login, and throws {@link OwnerConflictError} when it belongs to someone else,
- * belongs to an org, or the principal already holds a different user login.
+ * belongs to an org, spells another principal's subject, or the principal
+ * already holds a different user login. Logins claimed earlier are unaffected.
  */
 export async function ensureUserOwner(
   db: DbClient,
@@ -105,6 +115,7 @@ export async function ensureUserOwner(
   if (existingForPrincipal) {
     throw new OwnerConflictError(login);
   }
+  if (looksLikeAnotherSubject(login, principal)) throw new OwnerConflictError(login);
   const now = db.now();
   try {
     const result = await db.run(
@@ -112,8 +123,11 @@ export async function ensureUserOwner(
        SELECT ?, ?, 'user', ?, ?, ?, ?
         WHERE NOT EXISTS (
           SELECT 1 FROM owners WHERE principal_id = ? AND type = 'user'
-        )`,
-      [db.id(), login, principal.id, principal.displayName ?? null, now, now, principal.id],
+        ) AND (lower(?) = lower(?) OR NOT EXISTS (
+          SELECT 1 FROM principals WHERE lower(subject) = lower(?)
+        ))`,
+      [db.id(), login, principal.id, principal.displayName ?? null, now, now, principal.id,
+        login, principal.subject, login],
     );
     if (Number(result.meta.changes ?? 0) !== 1) {
       const raced = await resolveOwner(db, login);

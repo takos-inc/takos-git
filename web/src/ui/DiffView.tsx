@@ -2,7 +2,7 @@ import { For, Show, createSignal, createUniqueId, type JSX } from "solid-js";
 import { cn } from "../lib/cn.ts";
 import { Icons } from "../lib/Icons.tsx";
 import type { DiffHunk, DiffLine, FileDiff } from "../api/types.ts";
-import { diffHunkHeader } from "../lib/diff-lines.ts";
+import { diffHunkHeader, fileModeNote } from "../lib/diff-lines.ts";
 
 /**
  * Unified-diff renderer seam. Consumes the server `DiffPayload` file/hunk shape
@@ -85,6 +85,7 @@ export function FileDiffView(props: { file: FileDiff }): JSX.Element {
             <span class="text-subtle">{props.file.oldPath} → </span>
           </Show>
           {props.file.path}
+          <Show when={fileModeNote(props.file)}>{(note) => <span class="text-attention"> ({note()})</span>}</Show>
         </span>
         <span class="shrink-0 font-mono text-xs">
           <span class="text-success">+{props.file.additions}</span>{" "}

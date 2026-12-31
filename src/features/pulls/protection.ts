@@ -88,7 +88,7 @@ export async function evaluateMergeProtection(
   let reviewRows: ReviewVerdictRow[] = [];
   if (needReviews) {
     try {
-      const allReviewRows = await loadReviewVerdicts(db, prId);
+      const allReviewRows = await loadReviewVerdicts(db, prId, baseRef);
       const reviewerIds = allReviewRows.flatMap((row) =>
         row.reviewer_id ? [row.reviewer_id] : [],
       );
@@ -220,16 +220,29 @@ interface ReviewVerdictRow {
   created_at: number;
 }
 
+/**
+ * An approval counts only for the base it was given for. Before a merge, only a
+ * retarget moves `pull_requests.updated_at` past `created_at`, so an approval
+ * older than that is for another base, including retargets made by versions that
+ * did not dismiss approvals. A different `base_ref` means a retarget overtook
+ * this merge request.
+ */
 async function loadReviewVerdicts(
   db: DbClient,
   prId: string,
+  baseRef: string,
 ): Promise<ReviewVerdictRow[]> {
   return db.query<ReviewVerdictRow>(
-    `SELECT id, reviewer_id, state, commit_sha, created_at
-       FROM pr_reviews
-      WHERE pr_id = ?
-      ORDER BY created_at ASC, id ASC`,
-    [prId],
+    `SELECT r.id, r.reviewer_id, r.commit_sha, r.created_at,
+            CASE WHEN r.state = 'approved'
+                  AND (pr.base_ref <> ?
+                       OR (pr.updated_at > pr.created_at AND r.created_at < pr.updated_at))
+                 THEN 'dismissed' ELSE r.state END AS state
+       FROM pr_reviews r
+       JOIN pull_requests pr ON pr.id = r.pr_id
+      WHERE r.pr_id = ?
+      ORDER BY r.created_at ASC, r.id ASC`,
+    [baseRef, prId],
   );
 }
 
@@ -493,6 +506,19 @@ async function approvedOwnerAliases(
       if (principal.login) aliases.add(principal.login.toLowerCase());
     }
     for (const team of teams) aliases.add(team.alias.toLowerCase());
+    // A login is self-chosen, a subject is what the issuer verified. When a login
+    // equals the subject of someone else who can review here, the subject owns it.
+    const logins = principals.flatMap((p) =>
+      p.login && p.login.toLowerCase() !== p.subject.toLowerCase() ? [p.login.toLowerCase()] : [],
+    );
+    if (logins.length === 0) continue;
+    const named = await db.query<{ id: string; subject: string }>(
+      `SELECT id, subject FROM principals
+        WHERE lower(subject) IN (${logins.map(() => "?").join(", ")})`,
+      logins,
+    );
+    const eligible = await eligibleReviewerIds(db, repoId, named.map((p) => p.id));
+    for (const p of named) if (eligible.has(p.id)) aliases.delete(p.subject.toLowerCase());
   }
   return { subjects, aliases };
 }

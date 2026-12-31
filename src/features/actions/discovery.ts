@@ -17,7 +17,8 @@
  */
 
 import { getCommitData } from "../../git/object-store.ts";
-import { flattenTree, getBlobAtPath, listDirectory } from "../../git/tree-ops.ts";
+import { diffTrees } from "../../git/tree-diff.ts";
+import { getBlobAtPath, listDirectory } from "../../git/tree-ops.ts";
 import { FILE_MODES } from "../../git/git-objects.ts";
 import type { ObjectStoreBinding } from "../../git/types.ts";
 import {
@@ -188,27 +189,9 @@ export async function computeChangedFiles(
 ): Promise<string[]> {
   const afterCommit = await getCommitData(objects, afterSha);
   if (!afterCommit) return [];
-  const afterFiles = await flattenTree(objects, afterCommit.tree, "", {
-    skipSymlinks: true,
+  const beforeCommit = beforeSha ? await getCommitData(objects, beforeSha) : null;
+  const changed = await diffTrees(objects, beforeCommit?.tree ?? null, afterCommit.tree, {
+    detectRenames: false,
   });
-  if (!beforeSha) {
-    return afterFiles.map((file) => file.path).sort((a, b) => a.localeCompare(b));
-  }
-  const beforeCommit = await getCommitData(objects, beforeSha);
-  if (!beforeCommit) {
-    return afterFiles.map((file) => file.path).sort((a, b) => a.localeCompare(b));
-  }
-  const beforeFiles = await flattenTree(objects, beforeCommit.tree, "", {
-    skipSymlinks: true,
-  });
-  const beforeMap = new Map(beforeFiles.map((file) => [file.path, file.sha]));
-  const afterMap = new Map(afterFiles.map((file) => [file.path, file.sha]));
-  const changed = new Set<string>();
-  for (const [path, sha] of afterMap) {
-    if (beforeMap.get(path) !== sha) changed.add(path);
-  }
-  for (const path of beforeMap.keys()) {
-    if (!afterMap.has(path)) changed.add(path);
-  }
-  return Array.from(changed).sort((a, b) => a.localeCompare(b));
+  return changed.map((entry) => entry.path);
 }

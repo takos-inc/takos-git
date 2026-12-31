@@ -10,6 +10,7 @@
  */
 
 import type { ObjectStoreBinding } from "./types.ts";
+import { FILE_MODES } from "./git-objects.ts";
 import { getBlob, GitObjectTooLargeError } from "./object-store.ts";
 import {
   diffTrees,
@@ -32,6 +33,9 @@ export interface FileDiff {
   readonly path: string;
   readonly status: TreeDiffStatus;
   readonly oldPath?: string;
+  /** Git modes tell a symlink, submodule or executable from a plain file. */
+  readonly oldMode?: string;
+  readonly newMode?: string;
   readonly additions: number;
   readonly deletions: number;
   readonly binary: boolean;
@@ -63,9 +67,15 @@ const DEFAULT_MAX_FILE_BYTES = 1024 * 1024;
 async function loadText(
   store: ObjectStoreBinding,
   sha: string | undefined,
+  mode: string | undefined,
   maxBytes: number,
 ): Promise<{ text: string; binary: boolean; bytes: number } | "too_large"> {
   if (!sha) return { text: "", binary: false, bytes: 0 };
+  if (mode === FILE_MODES.GITLINK) {
+    // The commit lives in another repository; show the pointer, as git does.
+    const text = `Subproject commit ${sha}\n`;
+    return { text, binary: false, bytes: text.length };
+  }
   let blob: Uint8Array | null;
   try {
     blob = await getBlob(store, sha, maxBytes);
@@ -88,6 +98,8 @@ async function fileDiff(
     path: entry.path,
     status: entry.status,
     ...(entry.oldPath ? { oldPath: entry.oldPath } : {}),
+    ...(entry.oldMode ? { oldMode: entry.oldMode } : {}),
+    ...(entry.newMode ? { newMode: entry.newMode } : {}),
   };
 
   // A pure rename (identical OID) has no content change.
@@ -96,8 +108,8 @@ async function fileDiff(
   }
 
   const [oldSide, newSide] = await Promise.all([
-    loadText(store, entry.oldSha, options.maxFileBytes),
-    loadText(store, entry.newSha, options.maxFileBytes),
+    loadText(store, entry.oldSha, entry.oldMode, options.maxFileBytes),
+    loadText(store, entry.newSha, entry.newMode, options.maxFileBytes),
   ]);
 
   if (

@@ -19,7 +19,7 @@ import { computeGitState } from "./read-model.ts";
 import { emitRepoEvent } from "./events.ts";
 import { prReadHandler, prWriteHandler, readJson, type PrHandlerCtx } from "./shared.ts";
 import { submissionContextError, type SubmissionContextInput } from "../submission-context.ts";
-import { createReviewSubmission, getReviewSubmission, type ReviewSubmissionResult } from "./review-submissions.ts";
+import { createReviewSubmission, getReviewSubmission, REVIEWED_BASE_IS_CURRENT, type ReviewSubmissionResult } from "./review-submissions.ts";
 
 const REVIEW_STATES = new Set(["approved", "changes_requested", "commented"]);
 
@@ -28,6 +28,8 @@ interface SubmitBody extends SubmissionContextInput {
   status?: unknown;
   body?: unknown;
   commitSha?: unknown;
+  /** The base branch the reviewer was shown; omitted by older clients. */
+  baseRef?: unknown;
 }
 
 async function handleSubmit(ctx: RouteContext, prctx: PrHandlerCtx): Promise<Response> {
@@ -80,6 +82,7 @@ async function handleSubmit(ctx: RouteContext, prctx: PrHandlerCtx): Promise<Res
   // An old journal may recover an existing receipt without this field; it may
   // never create a new verdict against a head the caller did not review.
   if (commitSha === undefined) return errorResponse(422, "invalid_commit", "A new review requires its reviewed commitSha.");
+  if (body.baseRef !== undefined && body.baseRef !== pr.baseRef) return baseChanged();
   const gitState = await computeGitState(ctx.env.BUCKET, repo, pr, false);
   if (!gitState.headExists || gitState.headSha !== commitSha) {
     return errorResponse(409, "head_changed", "The pull-request head changed. Review the current version before submitting.");
@@ -87,11 +90,12 @@ async function handleSubmit(ctx: RouteContext, prctx: PrHandlerCtx): Promise<Res
 
   const submission = key === null ? null : await createReviewSubmission(db, pr, reviewerId!, key, { state, body: reviewBody, commitSha }, gitState.headSha);
   if (submission && submission.outcome !== "created") return submissionResponse(submission);
-  if (!submission) await db.run(
+  const inserted = submission ? null : await db.run(
     `INSERT INTO pr_reviews (id, pr_id, reviewer_id, state, body, commit_sha, submitted_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    [id, pr.id, reviewerId, state, reviewBody, gitState.headSha, now, now],
+     SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ${REVIEWED_BASE_IS_CURRENT}`,
+    [id, pr.id, reviewerId, state, reviewBody, gitState.headSha, now, now, pr.id, pr.baseRef],
   );
+  if (inserted && Number(inserted.meta.changes ?? 0) !== 1) return baseChanged();
 
   await emitRepoEvent({
     type: "pull_request.review.submitted",
@@ -115,7 +119,12 @@ async function handleSubmit(ctx: RouteContext, prctx: PrHandlerCtx): Promise<Res
   return json({ review: toReviewDto(row, map) }, 201);
 }
 
+function baseChanged(): Response {
+  return errorResponse(409, "base_changed", "The pull-request base changed. Review the current version before submitting.");
+}
+
 function submissionResponse(result: ReviewSubmissionResult): Response {
+  if (result.outcome === "base_changed") return baseChanged();
   if (result.outcome === "conflict") return errorResponse(409, "idempotency_conflict", "This submission key belongs to a different review.");
   if (result.outcome === "deleted") return errorResponse(410, "submission_deleted", "The original review no longer exists.");
   return json({ review: result.review }, 201, result.outcome === "replayed" ? { "Idempotency-Replayed": "true" } : undefined);

@@ -351,6 +351,7 @@ function Conversation(props: ConversationProps & { target: ConversationTarget })
             repo={props.repo}
             number={props.pr.number}
             headSha={props.pr.head.sha}
+            baseRef={props.pr.base.ref}
             allowNew={props.pr.state === "open"}
             recovery={target.repositoryId && target.recoveryScope && target.issueId ? {
               storage: () => sessionStorage, scope: target.recoveryScope,

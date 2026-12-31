@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { buildHunks } from "../../../src/git/text-diff.ts";
 import type { DiffHunk, DiffLine } from "../api/types.ts";
-import { diffHunkHeader, reviewLineTarget } from "./diff-lines.ts";
+import { diffHunkHeader, fileModeNote, reviewLineTarget } from "./diff-lines.ts";
 
 test("actual Worker hunks retain their text, extents and review line anchors", () => {
   const hunks: readonly DiffHunk[] = buildHunks("alpha\nold\nomega", "alpha\nnew\nomega");
@@ -38,4 +38,13 @@ test("JSON transport preserves the actual producer contract without another line
 test("a missing anchor is never replaced with an invented line number", () => {
   const lines: readonly DiffLine[] = [{ type: "delete", content: "old" }, { type: "add", content: "new" }, { type: "context", content: "same" }];
   expect(lines.map(reviewLineTarget)).toEqual([null, null, null]);
+});
+
+test("mode changes and non-regular entries are named; plain files are not", () => {
+  expect(fileModeNote({ oldMode: "100644", newMode: "120000" })).toBe("file → symlink");
+  expect(fileModeNote({ oldMode: "100644", newMode: "100755" })).toBe("file → executable");
+  expect(fileModeNote({ newMode: "160000" })).toBe("submodule");
+  expect(fileModeNote({ oldMode: "120000" })).toBe("symlink");
+  expect(fileModeNote({ oldMode: "100644", newMode: "100644" })).toBeNull();
+  expect(fileModeNote({})).toBeNull();
 });

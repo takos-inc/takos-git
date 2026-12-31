@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
 import { MemoryBucket } from "../test-bucket.ts";
-import { putBlob } from "./object-store.ts";
+import { computeChangedFiles } from "../features/actions/discovery.ts";
+import { putBlob, putCommit } from "./object-store.ts";
 import { buildTreeFromPaths } from "./tree-ops.ts";
 import { diffTrees, summarizeTreeDiff } from "./tree-diff.ts";
 import type { ObjectStoreBinding } from "./types.ts";
@@ -84,5 +85,30 @@ describe("diffTrees", () => {
     const entries = await diffTrees(store, null, head);
     expect(entries.every((e) => e.status === "added")).toBe(true);
     expect(entries.map((e) => e.path).sort()).toEqual(["dir/y.txt", "x.txt"]);
+  });
+});
+
+describe("push path filters", () => {
+  test("computeChangedFiles reports symlink, gitlink and mode-only changes", async () => {
+    const store = new MemoryBucket();
+    const who = { name: "T", email: "t@example", timestamp: 1_700_000_000, tzOffset: "+0000" };
+    const blob = await putBlob(store, new TextEncoder().encode("x"));
+    const other = await putBlob(store, new TextEncoder().encode("y"));
+    const commit = async (entries: Array<{ path: string; sha: string; mode: string }>, parents: string[]) =>
+      putCommit(store, { tree: await buildTreeFromPaths(store, entries), parents, author: who, committer: who, message: "m" });
+    const before = await commit([
+      { path: "keep", sha: blob, mode: "100644" },
+      { path: "link", sha: blob, mode: "120000" },
+      { path: "module", sha: "a".repeat(40), mode: "160000" },
+      { path: "run.sh", sha: blob, mode: "100644" },
+    ], []);
+    const after = await commit([
+      { path: "keep", sha: blob, mode: "100644" },
+      { path: "link", sha: other, mode: "120000" },
+      { path: "module", sha: "b".repeat(40), mode: "160000" },
+      { path: "run.sh", sha: blob, mode: "100755" },
+    ], [before]);
+    expect(await computeChangedFiles(store, after, before)).toEqual(["link", "module", "run.sh"]);
+    expect(await computeChangedFiles(store, after, null)).toEqual(["keep", "link", "module", "run.sh"]);
   });
 });

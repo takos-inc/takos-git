@@ -185,10 +185,13 @@ async function handleUpdate(ctx: RouteContext, prctx: PrHandlerCtx): Promise<Res
     const refs = await readRepoRefs(ctx.env.BUCKET, repo);
     const base = refs.refs.find((r) => r.name === `refs/heads/${newBase}`);
     if (!base) return errorResponse(422, "base_not_found", `Base branch '${newBase}' does not exist.`);
-    await db.run(
-      `UPDATE pull_requests SET base_ref = ?, base_sha = ?, merge_base_sha = NULL, mergeable = 'unknown', updated_at = ? WHERE id = ?`,
-      [newBase, base.sha, now, pr.id],
-    );
+    // Another base means another set of commits: an approval of the old one says
+    // nothing about it. A change request still stands until its reviewer lifts it.
+    await db.batch([
+      { sql: `UPDATE pull_requests SET base_ref = ?, base_sha = ?, merge_base_sha = NULL, mergeable = 'unknown', updated_at = ? WHERE id = ?`,
+        params: [newBase, base.sha, now, pr.id] },
+      { sql: `UPDATE pr_reviews SET state = 'dismissed' WHERE pr_id = ? AND state = 'approved'`, params: [pr.id] },
+    ]);
   }
 
   if (issueSets.length === 0 && !(newBase && newBase !== pr.baseRef)) {

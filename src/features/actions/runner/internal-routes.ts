@@ -149,7 +149,7 @@ async function checkout(
   const commit = await getCommitData(objects, located.sha, MAX_COMMIT_BYTES);
   if (!commit) return json(404, { error: "commit_not_found" });
 
-  const files = await flattenTree(objects, commit.tree, "", { skipSymlinks: true });
+  const files = await flattenTree(objects, commit.tree, "", { symlinks: "skip" });
   const entries: TarEntry[] = [];
   for (const file of files) {
     const bytes = await getBlob(objects, file.sha, MAX_CHECKOUT_FILE_BYTES);

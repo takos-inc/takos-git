@@ -6,7 +6,7 @@ import { isRecord } from "../../lib/submission-journal.ts";
 import { createReviewJournal, reviewContext, type ReviewAttempt, type ReviewFormSnapshot, type ReviewJournalOptions, type ReviewVerdict } from "./review-journal.ts";
 import { createReviewDraftStore, REVIEW_DRAFT_ERROR, type SavedReviewDraft } from "./review-draft.ts";
 export type { ReviewVerdict } from "./review-journal.ts";
-interface ReviewTarget { owner: string; repo: string; number: number; headSha: string }
+interface ReviewTarget { owner: string; repo: string; number: number; headSha: string; baseRef: string }
 export interface ReviewAcknowledgment { keepOpen: boolean }
 
 /** Persist one original intent before dispatch; recovery is explicit and same-key. */
@@ -17,7 +17,7 @@ export function createReviewSubmission(options: {
   onSubmitted: (ack: ReviewAcknowledgment) => void;
   onSuccess: (state: ReviewVerdict) => void;
 }) {
-  const reviewedHead = options.target().headSha;
+  const reviewedHead = options.target().headSha, reviewedBase = options.target().baseRef;
   const flow = createJournaledSubmission<ReviewAttempt, ReviewFormSnapshot>(options.recovery ? createReviewJournal(options.recovery) : null,
     (a): ReviewFormSnapshot => ({ body: body(), revision: a.submittedRevision }));
   const drafts = options.recovery ? createReviewDraftStore(options.recovery) : null;
@@ -56,7 +56,7 @@ export function createReviewSubmission(options: {
     setBusy(attempt.state); setError(null);
     try {
       const response = await pullsApi.submitReview(target.owner, target.repo, target.number, {
-        state: attempt.state, body: attempt.body ?? undefined, commitSha: attempt.commitSha, ...attempt.context,
+        state: attempt.state, body: attempt.body ?? undefined, commitSha: attempt.commitSha, baseRef: attempt.baseRef, ...attempt.context,
       }, attempt.idempotencyKey);
       if (!current()) return;
       const review = isRecord(response) ? response.review : null;
@@ -79,7 +79,7 @@ export function createReviewSubmission(options: {
     } catch (err) {
       if (current()) {
         flow.fail(attempt, err);
-        if (err instanceof ApiError && err.status === 409 && err.code === "head_changed") {
+        if (err instanceof ApiError && err.status === 409 && (err.code === "head_changed" || err.code === "base_changed")) {
           // This owning route looked up the original receipt before refusing a
           // new insert. Preserve the draft before retiring this no-effect attempt.
           try { saveDraft({ body: body(), revision }); draftActive = true; flow.resolve(attempt); }
@@ -95,12 +95,15 @@ export function createReviewSubmission(options: {
     if (!/^[a-f0-9]{40}$/u.test(reviewedHead) || reviewedHead !== options.target().headSha) {
       setError("The reviewed head changed. Reopen the review form after checking the current version."); return;
     }
+    if (!reviewedBase || reviewedBase !== options.target().baseRef) {
+      setError("The base branch changed. Reopen the review form after checking the current version."); return;
+    }
     if (!options.recovery) { setError("Safe review recovery is unavailable. Reload after the server has been updated."); return; }
     if (!draftAvailable()) { setError(REVIEW_DRAFT_ERROR); return; }
     const text = body().trim();
     if (state === "commented" && !text) { setError("A comment review requires a message."); return; }
     const attempt: ReviewAttempt = { idempotencyKey: crypto.randomUUID(), revision, submittedRevision: revision,
-      state, body: text || null, commitSha: reviewedHead, context: reviewContext(options.recovery) };
+      state, body: text || null, commitSha: reviewedHead, baseRef: reviewedBase, context: reviewContext(options.recovery) };
     try { if (!flow.begin(attempt)) return; }
     catch (err) { setError(err instanceof Error ? err.message : "Review recovery could not be saved."); return; }
     await send(attempt);

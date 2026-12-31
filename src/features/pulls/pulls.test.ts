@@ -1046,6 +1046,297 @@ describe("pulls: branch protection at merge", () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// Security regressions: what was approved must be what is merged
+// ---------------------------------------------------------------------------
+
+async function api(fx: Fixture, method: string, path: string, body: unknown, token: string) {
+  const response = await dispatch(fx.reg, jsonRequest(method, `/api/v1/repos/alice/web${path}`, body, token), fx.handle.env);
+  return { status: response.status, body: (await response.json()) as any };
+}
+
+async function protect(fx: Fixture, columns: Record<string, number>): Promise<void> {
+  const repo = await fx.handle.db.queryOne<{ id: string }>(`SELECT id FROM repositories WHERE storage_key = 'alice/web'`);
+  const now = fx.handle.db.now();
+  const names = Object.keys(columns);
+  await fx.handle.db.run(
+    `INSERT INTO branch_protection_rules (id, repo_id, pattern, enforce_admins, created_at, updated_at, ${names.join(", ")})
+     VALUES (?, ?, 'main', 1, ?, ?, ${names.map(() => "?").join(", ")})`,
+    [fx.handle.db.id(), repo!.id, now, now, ...Object.values(columns)],
+  );
+}
+
+/** Overlay raw `{path, sha, mode}` entries (symlinks, gitlinks, modes) on a parent. */
+async function addEntries(
+  fx: Fixture,
+  parentSha: string,
+  parentFiles: Array<{ path: string; content: string }>,
+  entries: Array<{ path: string; sha?: string; content?: string; mode: string }>,
+): Promise<string> {
+  const objects = repositoryObjectStore(fx.handle.env.BUCKET as ObjectStoreBinding, fx.repo);
+  const map = new Map<string, { path: string; sha: string; mode: string }>();
+  for (const file of [...parentFiles.map((f) => ({ ...f, mode: "100644", sha: undefined })), ...entries]) {
+    const sha = file.sha ?? (await putBlob(objects, new TextEncoder().encode(file.content)));
+    map.set(file.path, { path: file.path, sha, mode: file.mode });
+  }
+  const tree = await buildTreeFromPaths(objects, [...map.values()]);
+  return putCommit(objects, { tree, parents: [parentSha], author: SIG, committer: SIG, message: "entries\n" });
+}
+
+describe("pulls: approvals follow the change being merged", () => {
+  /** main=C0; staging=C1 (never reviewed); feature=C2. PR #1 is feature -> staging. */
+  async function launderingFixture(rule: Record<string, number> = { required_reviews: 1, dismiss_stale_reviews: 1, strict_status_checks: 1 }) {
+    const fx = await setupRepo({ bobWriter: true });
+    const bucket = fx.handle.env.BUCKET as ObjectStoreBinding;
+    const objects = repositoryObjectStore(bucket, fx.repo);
+    const hidden = await addCommit(objects, fx.c0, [{ path: "hidden.txt", content: "unreviewed\n" }], "hidden\n");
+    const head = await addCommit(objects, hidden, [{ path: "benign.txt", content: "ok\n" }], "benign\n");
+    await setBranch(bucket, fx.repo, "staging", hidden);
+    await setBranch(bucket, fx.repo, "feature", head);
+    await protect(fx, rule);
+    expect((await api(fx, "POST", "/pulls", { title: "PR", head: "feature", base: "staging" }, "taksrv_alice_w")).status).toBe(201);
+    return { ...fx, head };
+  }
+  const approve = (fx: Fixture & { head: string }, extra: Record<string, unknown> = {}) =>
+    api(fx, "POST", "/pulls/1/reviews", { state: "approved", commitSha: fx.head, ...extra }, "taksrv_bob_w");
+  const merge = (fx: Fixture) => api(fx, "POST", "/pulls/1/merge", { merge_method: "merge" }, "taksrv_alice_w");
+
+  test("retargeting the base dismisses earlier approvals; a new approval permits the merge", async () => {
+    const fx = await launderingFixture();
+    expect((await approve(fx)).status).toBe(201);
+    expect((await api(fx, "PATCH", "/pulls/1", { base: "main" }, "taksrv_alice_w")).status).toBe(200);
+
+    const blocked = await merge(fx);
+    expect(blocked.status).toBe(403);
+    expect(blocked.body.error.code).toBe("review_required");
+    const reviews = await api(fx, "GET", "/pulls/1/reviews", undefined, "taksrv_alice_r");
+    expect(reviews.body.reviews.map((r: { state: string }) => r.state)).toEqual(["dismissed"]);
+
+    expect((await approve(fx)).status).toBe(201);
+    expect((await merge(fx)).status).toBe(200);
+  });
+
+  test("retargeting away and back does not revive an approval", async () => {
+    const fx = await launderingFixture();
+    expect((await api(fx, "PATCH", "/pulls/1", { base: "main" }, "taksrv_alice_w")).status).toBe(200);
+    expect((await approve(fx)).status).toBe(201);
+    for (const base of ["staging", "main"]) {
+      expect((await api(fx, "PATCH", "/pulls/1", { base }, "taksrv_alice_w")).status).toBe(200);
+    }
+    expect((await merge(fx)).body.error.code).toBe("review_required");
+  });
+
+  test("retargeting keeps a changes_requested verdict", async () => {
+    const fx = await launderingFixture();
+    expect((await api(fx, "POST", "/pulls/1/reviews", { state: "changes_requested", body: "no", commitSha: fx.head }, "taksrv_bob_w")).status).toBe(201);
+    expect((await api(fx, "PATCH", "/pulls/1", { base: "main" }, "taksrv_alice_w")).status).toBe(200);
+    expect((await merge(fx)).body.error.code).toBe("changes_requested");
+  });
+
+  test("editing the title or re-sending the same base keeps approvals", async () => {
+    const fx = await launderingFixture();
+    expect((await api(fx, "PATCH", "/pulls/1", { base: "main" }, "taksrv_alice_w")).status).toBe(200);
+    expect((await approve(fx)).status).toBe(201);
+    expect((await api(fx, "PATCH", "/pulls/1", { title: "Renamed", base: "main" }, "taksrv_alice_w")).status).toBe(200);
+    expect((await merge(fx)).status).toBe(200);
+  });
+
+  test("the merge check ignores an approval retained by a retarget made before this version", async () => {
+    const fx = await launderingFixture();
+    expect((await approve(fx)).status).toBe(201);
+    // Exactly the write older versions performed on retarget: no review change.
+    // Routes stamp rows with the wall clock, so keep the three events apart.
+    await Bun.sleep(5);
+    await fx.handle.db.run(
+      `UPDATE pull_requests SET base_ref = 'main', base_sha = ?, merge_base_sha = NULL, mergeable = 'unknown', updated_at = ?`,
+      [fx.c0, Date.now()],
+    );
+    const blocked = await merge(fx);
+    expect(blocked.status).toBe(403);
+    expect(blocked.body.error.code).toBe("review_required");
+    expect((await approve(fx)).status).toBe(201);
+    expect((await merge(fx)).status).toBe(200);
+  });
+
+  test("a review naming the base it was read against is refused after a retarget", async () => {
+    const fx = await launderingFixture();
+    expect((await api(fx, "PATCH", "/pulls/1", { base: "main" }, "taksrv_alice_w")).status).toBe(200);
+    const stale = await approve(fx, { baseRef: "staging" });
+    expect(stale.status).toBe(409);
+    expect(stale.body.error.code).toBe("base_changed");
+    expect((await merge(fx)).body.error.code).toBe("review_required");
+    expect((await approve(fx, { baseRef: "main" })).status).toBe(201);
+    expect((await merge(fx)).status).toBe(200);
+  });
+
+  for (const keyed of [false, true]) {
+    test(`a retarget racing a ${keyed ? "recoverable " : ""}review submission cannot leave an approval for the old base`, async () => {
+      const fx = await launderingFixture();
+      const env = fx.handle.env, bucket = env.BUCKET as ObjectStoreBinding;
+      let armed = true;
+      // The review handler has already loaded the PR when it reads the refs doc.
+      env.BUCKET = new Proxy(bucket, {
+        get(target, property) {
+          const value = Reflect.get(target, property) as unknown;
+          if (property !== "get") return typeof value === "function" ? value.bind(target) : value;
+          return async (key: string) => {
+            if (armed && key === "git/v2/refs/alice/web.json") {
+              armed = false;
+              expect((await api(fx, "PATCH", "/pulls/1", { base: "main" }, "taksrv_alice_w")).status).toBe(200);
+            }
+            return target.get(key);
+          };
+        },
+      });
+      const request = jsonRequest("POST", `/api/v1/repos/alice/web/pulls/1/reviews${keyed ? "/submissions" : ""}`,
+        { state: "approved", commitSha: fx.head }, "taksrv_bob_w");
+      if (keyed) request.headers.set("Idempotency-Key", "race");
+      const raced = await dispatch(fx.reg, request, env);
+      expect(armed).toBe(false);
+      expect(raced.status).toBe(409);
+      expect(((await raced.json()) as any).error.code).toBe("base_changed");
+      expect(await fx.handle.db.query("SELECT id FROM pr_reviews")).toEqual([]);
+      expect(await fx.handle.db.query("SELECT review_id FROM pull_review_submissions")).toEqual([]);
+      expect((await merge(fx)).body.error.code).toBe("review_required");
+    });
+  }
+
+  test("head updates: approvals are dropped with dismiss_stale_reviews and kept only when the rule opts out", async () => {
+    for (const dismiss of [1, 0]) {
+      const fx = await launderingFixture({ required_reviews: 1, dismiss_stale_reviews: dismiss });
+      expect((await api(fx, "PATCH", "/pulls/1", { base: "main" }, "taksrv_alice_w")).status).toBe(200);
+      expect((await approve(fx)).status).toBe(201);
+      const bucket = fx.handle.env.BUCKET as ObjectStoreBinding;
+      const next = await addCommit(repositoryObjectStore(bucket, fx.repo), fx.head, [{ path: "later.txt", content: "later\n" }], "later\n");
+      await setBranch(bucket, fx.repo, "feature", next);
+      expect((await merge(fx)).status).toBe(dismiss ? 403 : 200);
+    }
+  });
+});
+
+describe("pulls: every changed tree entry reaches CODEOWNERS and the diff", () => {
+  const OWNERS = [{ path: ".github/CODEOWNERS", content: "/secure/ @sub-carol\n" }, { path: "secure/run.sh", content: "echo ok\n" }];
+  const GITLINK_A = "a".repeat(40), GITLINK_B = "b".repeat(40);
+  const cases: Array<{ name: string; base?: Array<{ path: string; sha?: string; content?: string; mode: string }>; head: Array<{ path: string; sha?: string; content?: string; mode: string }>; path: string; status: string }> = [
+    { name: "added symlink", head: [{ path: "secure/link", content: "../elsewhere", mode: "120000" }], path: "secure/link", status: "added" },
+    { name: "retargeted symlink", base: [{ path: "secure/link", content: "a", mode: "120000" }], head: [{ path: "secure/link", content: "b", mode: "120000" }], path: "secure/link", status: "modified" },
+    { name: "deleted symlink", base: [{ path: "secure/link", content: "a", mode: "120000" }], head: [], path: "secure/link", status: "deleted" },
+    { name: "file replaced by a symlink with the same bytes", head: [{ path: "secure/run.sh", content: "echo ok\n", mode: "120000" }], path: "secure/run.sh", status: "modified" },
+    { name: "added gitlink", head: [{ path: "secure/module", sha: GITLINK_A, mode: "160000" }], path: "secure/module", status: "added" },
+    { name: "moved gitlink", base: [{ path: "secure/module", sha: GITLINK_A, mode: "160000" }], head: [{ path: "secure/module", sha: GITLINK_B, mode: "160000" }], path: "secure/module", status: "modified" },
+    { name: "mode-only change", head: [{ path: "secure/run.sh", content: "echo ok\n", mode: "100755" }], path: "secure/run.sh", status: "modified" },
+  ];
+  for (const method of ["merge", "squash", "rebase"]) {
+    for (const item of cases) {
+      test(`${item.name} is shown and needs its code owner (fast-forward ${method})`, async () => {
+        const fx = await setupRepo({ bobWriter: true });
+        const bucket = fx.handle.env.BUCKET as ObjectStoreBinding;
+        const base = await addEntries(fx, fx.c0, OWNERS, item.base ?? []);
+        const head = await addEntries(fx, base, OWNERS, item.head);
+        await setBranch(bucket, fx.repo, "main", base);
+        await setBranch(bucket, fx.repo, "feature", head);
+        await protect(fx, { require_code_owner: 1 });
+        expect((await api(fx, "POST", "/pulls", { title: "PR", head: "feature", base: "main" }, "taksrv_alice_w")).status).toBe(201);
+        for (const view of ["files", "diff"]) {
+          const shown = await api(fx, "GET", `/pulls/1/${view}`, undefined, "taksrv_alice_r");
+          expect(shown.status).toBe(200);
+          expect(shown.body.files).toHaveLength(1);
+          expect(shown.body.files[0]).toMatchObject({ path: item.path, status: item.status });
+          expect(shown.body.files[0].oldMode !== undefined || shown.body.files[0].newMode !== undefined).toBe(true);
+        }
+        expect((await api(fx, "POST", "/pulls/1/reviews", { state: "approved", commitSha: head }, "taksrv_bob_w")).status).toBe(201);
+        const blocked = await api(fx, "POST", "/pulls/1/merge", { merge_method: method }, "taksrv_alice_w");
+        expect(blocked.status).toBe(403);
+        expect(blocked.body.error).toMatchObject({ code: "code_owner_review_required", details: { paths: [item.path] } });
+
+        await api(fx, "PUT", "/collaborators/sub-carol", { role: "writer", bindingId: "binding_sub-carol" }, "taksrv_alice_a");
+        expect((await api(fx, "POST", "/pulls/1/reviews", { state: "approved", commitSha: head }, "taksrv_carol_w")).status).toBe(201);
+        expect((await api(fx, "POST", "/pulls/1/merge", { merge_method: method }, "taksrv_alice_w")).status).toBe(200);
+      });
+    }
+  }
+
+  test("gitlink and symlink hunks show what they point at", async () => {
+    const fx = await setupRepo();
+    const head = await addEntries(fx, fx.c0, [{ path: "README.md", content: "# base\n" }], [
+      { path: "link", content: "/etc/passwd", mode: "120000" },
+      { path: "module", sha: GITLINK_A, mode: "160000" },
+    ]);
+    await setBranch(fx.handle.env.BUCKET as ObjectStoreBinding, fx.repo, "feature", head);
+    await api(fx, "POST", "/pulls", { title: "PR", head: "feature", base: "main" }, "taksrv_alice_w");
+    const diff = await api(fx, "GET", "/pulls/1/diff", undefined, "taksrv_alice_r");
+    expect(JSON.stringify(diff.body.files[0])).toContain("/etc/passwd");
+    expect(diff.body.files[0].newMode).toBe("120000");
+    expect(JSON.stringify(diff.body.files[1])).toContain(`Subproject commit ${GITLINK_A}`);
+    expect(diff.body.files[1].newMode).toBe("160000");
+  });
+});
+
+describe("pulls: CODEOWNERS identities cannot be self-assigned", () => {
+  async function owned(entry: string) {
+    const fx = await setupRepo({ bobWriter: true });
+    const bucket = fx.handle.env.BUCKET as ObjectStoreBinding;
+    const objects = repositoryObjectStore(bucket, fx.repo);
+    const base = await addCommit(objects, fx.c0, [{ path: ".github/CODEOWNERS", content: `* ${entry}\n` }], "owners\n");
+    const head = await addCommit(objects, base, [{ path: "app.ts", content: "x\n" }], "code\n");
+    await setBranch(bucket, fx.repo, "main", base);
+    await setBranch(bucket, fx.repo, "feature", head);
+    await protect(fx, { require_code_owner: 1 });
+    await api(fx, "POST", "/pulls", { title: "PR", head: "feature", base: "main" }, "taksrv_alice_w");
+    const approve = (token: string) => api(fx, "POST", "/pulls/1/reviews", { state: "approved", commitSha: head }, token);
+    const merge = () => api(fx, "POST", "/pulls/1/merge", { merge_method: "merge" }, "taksrv_alice_w");
+    const claim = (owner: string, token: string) =>
+      dispatch(fx.reg, jsonRequest("POST", "/api/v1/repos", { owner, name: "mine" }, token), fx.handle.env);
+    const grantCarol = () => api(fx, "PUT", "/collaborators/sub-carol", { role: "writer", bindingId: "binding_sub-carol" }, "taksrv_alice_a");
+    return { ...fx, approve, merge, claim, grantCarol };
+  }
+
+  for (const login of ["sub-carol", "SUB-Carol"]) {
+    test(`claiming another principal's subject as a login is refused (${login})`, async () => {
+      const fx = await owned("@sub-carol");
+      await fx.grantCarol();
+      const claimed = await fx.claim(login, "taksrv_bob_w");
+      expect(claimed.status).toBe(409);
+      expect(((await claimed.json()) as any).error.code).toBe("owner_conflict");
+      await fx.approve("taksrv_bob_w");
+      expect((await fx.merge()).body.error.code).toBe("code_owner_review_required");
+      // The real subject still may use its own name, and still approves.
+      expect((await fx.claim("sub-carol", "taksrv_carol_w")).status).toBe(201);
+      await fx.approve("taksrv_carol_w");
+      expect((await fx.merge()).status).toBe(200);
+    });
+  }
+
+  test("a login claimed before the named subject was known stops counting once that subject can review", async () => {
+    const fx = await owned("@sub-carol");
+    expect((await fx.claim("sub-carol", "taksrv_bob_w")).status).toBe(201);
+    await fx.approve("taksrv_bob_w");
+    await fx.grantCarol();
+    expect((await fx.merge()).body.error.code).toBe("code_owner_review_required");
+    await fx.approve("taksrv_carol_w");
+    expect((await fx.merge()).status).toBe(200);
+  });
+
+  test("a Takosumi Accounts subject is never claimable as someone else's login, even before first sign-in", async () => {
+    const fx = await owned("@tsub_0123456789abcdef0123456789abcdef");
+    expect((await fx.claim("tsub_0123456789abcdef0123456789abcdef", "taksrv_bob_w")).status).toBe(409);
+  });
+
+  test("an existing owner named by login keeps approving and keeps the namespace", async () => {
+    const fx = await owned("@Bob");
+    expect((await fx.claim("bob", "taksrv_bob_w")).status).toBe(201);
+    // An unrelated principal whose subject happens to equal the login, without access here.
+    const now = fx.handle.db.now();
+    await fx.handle.db.run(
+      `INSERT INTO principals (id, issuer, subject, binding_id, kind, created_at, updated_at) VALUES ('p-x', 'https://accounts.example', 'bob', '', 'user', ?, ?)`,
+      [now, now],
+    );
+    await fx.approve("taksrv_bob_w");
+    expect((await fx.merge()).status).toBe(200);
+    expect((await dispatch(fx.reg, jsonRequest("POST", "/api/v1/repos", { owner: "bob", name: "second" }, "taksrv_bob_w"), fx.handle.env)).status).toBe(201);
+  });
+});
+
 describe("pulls: two-phase CAS boundary", () => {
   test("a concurrent refs-doc write during merge yields a 409 ref_conflict", async () => {
     const fx = await setupRepo();

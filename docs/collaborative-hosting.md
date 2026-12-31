@@ -67,7 +67,13 @@ Per-repository refs documents with conditional ETag CAS writes remain the atomic
 - Optional `Idempotency-Key` headers bind PR creation, issue creation, issue/PR comments, and review submissions (`POST /api/v1/repos/:owner/:repo/pulls/:number/reviews/submissions`) to atomic `DB` receipts (`migrations/0005` through `0008`).
 - Replaying the exact key and payload returns the original committed result even if branches moved or the PR closed; changing intent returns `409` and deleted originals return `410` without resurrecting records.
 - The web UI journals pending keyed submissions and newer unsent edits separately in current-tab `sessionStorage` keyed by caller `recoveryScope`, `repository_id`, and `issue_id`, restoring uncertain results across reloads for explicit user retry without automatic POSTs or persisting auth credentials.
-- Reviews and inline diff comments send the exact displayed `commitSha`; the Worker verifies it matches the authoritative PR head before creating a new review.
+- Reviews and inline diff comments send the exact displayed `commitSha`; the Worker verifies it matches the authoritative PR head before creating a new review. A review may also send the displayed `baseRef`; if the PR now targets another base it is refused with `409 base_changed`.
+
+### Approvals and CODEOWNERS
+
+- An approval counts only for the base branch it was given for. Changing a PR's base dismisses its approvals; a request for changes stays until its reviewer lifts it. New commits on the head dismiss approvals when the rule sets `dismissStaleReviews`, which is off by default.
+- PR and commit diffs list every changed tree entry, including symlinks, submodules and mode-only changes, with `oldMode`/`newMode`. CODEOWNERS is evaluated over the same list.
+- `@name` in CODEOWNERS matches a reviewer's verified subject or personal owner login. A personal login is chosen on first use, so a new login cannot equal another known principal's subject or any Takosumi Accounts subject (`tsub_…`), and an existing login stops counting where the person whose subject it spells can review. A handle nobody has claimed yet belongs to whoever claims it first: name people by subject when that matters.
 
 ## Authentication and Authorization
 
