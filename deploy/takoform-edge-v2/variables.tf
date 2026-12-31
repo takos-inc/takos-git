@@ -37,7 +37,7 @@ variable "custom_domain" {
 variable "worker_manifest_url" {
   description = "Public HTTPS URL of the Worker/2.0.0 code JSON manifest (direct HTTP 200, zero redirects, identity encoding)."
   type        = string
-  default     = "https://raw.githubusercontent.com/takos-inc/takos-git/9fd6295a7e831d24556231aaafdedf089c0cd990/deploy/takoform-edge-v2/artifacts/worker-manifest.json"
+  default     = "https://raw.githubusercontent.com/takos-inc/takos-git/eeee44f626f657c46d2f3d37622ba3cd4bde7329/deploy/takoform-edge-v2/artifacts/worker-manifest.json"
   nullable    = false
 
   validation {
@@ -54,7 +54,7 @@ variable "worker_manifest_url" {
 variable "worker_manifest_sha256" {
   description = "Lowercase 64-hex SHA-256 digest of the Worker/2.0.0 code JSON manifest bytes."
   type        = string
-  default     = "5f179e55ed086b5818f8fdde5bc8fe98934998822f0ef310798e23ffe12d9b8f"
+  default     = "b00366c85a47927ebf6db8d0566f502ad1c73f05144783f4d44fcd6ad078b3c8"
   nullable    = false
 
   validation {
