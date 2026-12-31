@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.6.5 — Change requests stay until their reviewer approves
+
+- With "Dismiss stale reviews" on, new commits now reset approvals only. A request
+  for changes keeps blocking the merge until that reviewer approves, as documented.
+- After updating, an open pull request may be blocked again by an older request for
+  changes. Ask that reviewer to approve the current version. There is no separate
+  way to dismiss the request; it also stops counting if the reviewer no longer has
+  write access to the repository.
+- A fork shows the name of its upstream only to people who can read the upstream.
+  For everyone else, including the fork's owner, `forkOf` is `null` in the API and
+  the "forked from" line is not shown. The fork itself keeps working.
+- The Edge v2 module pins the rebuilt Worker by commit and SHA-256.
+
 ## v0.6.4 — Every path in a tree names one entry
 
 - Pushes with a malformed Git tree are refused: repeated names, a file and a

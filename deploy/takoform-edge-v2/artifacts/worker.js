@@ -3057,10 +3057,13 @@ var REPO_SELECT = `
          r.generation, r.lifecycle_state,
          r.created_at, r.updated_at,
          o.login AS owner_login, o.type AS owner_type, o.principal_id AS owner_principal_id,
-         po.login AS fork_owner_login, pr.name AS fork_name
+         pr.owner_id AS fork_owner_id, po.login AS fork_owner_login,
+         po.type AS fork_owner_type, po.principal_id AS fork_owner_principal_id,
+         pr.name AS fork_name, pr.visibility AS fork_visibility,
+         pr.default_branch AS fork_default_branch
     FROM repositories r
     JOIN owners o ON o.id = r.owner_id
-    LEFT JOIN repositories pr ON pr.id = r.fork_of_id
+    LEFT JOIN repositories pr ON pr.id = r.fork_of_id AND pr.lifecycle_state = 'active'
     LEFT JOIN owners po ON po.id = pr.owner_id`;
 function normalizeVisibility2(value) {
   return value === "public" || value === "internal" ? value : "private";
@@ -3080,7 +3083,16 @@ function toRepoRow(row) {
     description: row.description,
     visibility: normalizeVisibility2(row.visibility),
     defaultBranch: row.default_branch,
-    forkParent: row.fork_owner_login && row.fork_name ? `${row.fork_owner_login}/${row.fork_name}` : null,
+    forkParent: row.fork_of_id && row.fork_owner_id && row.fork_owner_login && row.fork_name ? {
+      id: row.fork_of_id,
+      ownerId: row.fork_owner_id,
+      ownerLogin: row.fork_owner_login,
+      ownerType: row.fork_owner_type === "org" ? "org" : "user",
+      ownerPrincipalId: row.fork_owner_principal_id,
+      name: row.fork_name,
+      visibility: normalizeVisibility2(row.fork_visibility ?? "private"),
+      defaultBranch: row.fork_default_branch ?? ""
+    } : null,
     isArchived: row.is_archived !== 0,
     isTemplate: row.is_template !== 0,
     pushedAt: row.pushed_at,
@@ -3097,7 +3109,9 @@ function cloneUrlFor(originBase, storageKey) {
   const base = originBase.replace(/\/$/u, "");
   return `${base}/git/${encodedRepoPath(storageKey)}.git`;
 }
-function toRepositoryDto(row, originBase) {
+async function toRepositoryDto(db, principal, row, originBase) {
+  const parent = row.forkParent;
+  const parentReadable = parent !== null && await effectiveRole(db, principal, parent) !== null;
   return {
     id: row.id,
     owner: row.ownerLogin,
@@ -3108,7 +3122,7 @@ function toRepositoryDto(row, originBase) {
     description: row.description,
     isArchived: row.isArchived,
     isTemplate: row.isTemplate,
-    forkOf: row.forkParent,
+    forkOf: parentReadable ? `${parent.ownerLogin}/${parent.name}` : null,
     cloneUrl: cloneUrlFor(originBase, row.storageKey),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -3118,9 +3132,9 @@ function toRepositoryDto(row, originBase) {
 async function readRepositoryDefaultBranch(bucket, storageKey, configured) {
   return (await readRepoRefs(bucket, storageKey)).defaultBranch ?? configured;
 }
-async function readRepositoryDto(bucket, row, originBase) {
+async function readRepositoryDto(bucket, db, principal, row, originBase) {
   const defaultBranch = await readRepositoryDefaultBranch(bucket, row.storageKey, row.defaultBranch);
-  return { ...toRepositoryDto(row, originBase), defaultBranch };
+  return { ...await toRepositoryDto(db, principal, row, originBase), defaultBranch };
 }
 async function getRepoRow(db, owner, name) {
   const row = await db.queryOne(`${REPO_SELECT} WHERE o.login = ? COLLATE NOCASE AND r.name = ? COLLATE NOCASE
@@ -3780,7 +3794,7 @@ async function handleMcp(request, env, interfaceUserInfoFetch) {
     return jsonRpcResult(body.id, {
       protocolVersion: MCP_PROTOCOL_VERSION,
       capabilities: { tools: {} },
-      serverInfo: { name: "takos-git", version: "0.6.4" }
+      serverInfo: { name: "takos-git", version: "0.6.5" }
     });
   }
   if (body.method === "notifications/initialized")
@@ -7164,7 +7178,7 @@ async function handleInfo(ctx, access) {
   if (!row)
     return errorResponse2(404, "not_found", "Not Found");
   const counts = await repoRefCounts(ctx.env.BUCKET, row.storageKey);
-  const dto = toRepositoryDto(row, originBase(ctx));
+  const dto = await toRepositoryDto(ctx.db, access.auth.principal, row, originBase(ctx));
   return json5({ repository: { ...dto, ...counts, defaultBranch: counts.defaultBranch ?? row.defaultBranch } });
 }
 async function handleBranches(ctx, access) {
@@ -7523,7 +7537,7 @@ var listReposHandler = async (ctx) => {
   const page = await listReadableRepos(ctx.db, identity.principal, { limit, cursor });
   const base = originBase(ctx);
   return json5({
-    repositories: await Promise.all(page.repos.map((repo) => readRepositoryDto(ctx.env.BUCKET, repo, base))),
+    repositories: await Promise.all(page.repos.map((repo) => readRepositoryDto(ctx.env.BUCKET, ctx.db, identity.principal, repo, base))),
     nextCursor: page.nextCursor
   });
 };
@@ -8049,7 +8063,7 @@ var createRepoHandler = async (ctx) => {
   if (!result.ok) {
     return errorResponse2(409, result.code, "Repository already exists.");
   }
-  return json5({ repository: toRepositoryDto(result.repo, originBase2(ctx)) }, 201);
+  return json5({ repository: await toRepositoryDto(ctx.db, identity.principal, result.repo, originBase2(ctx)) }, 201);
 };
 var patchRepoHandler = async (ctx) => {
   const access = await requireRepoAccess(ctx, "repo.admin", SCOPES.hostingAdmin);
@@ -8096,14 +8110,14 @@ var patchRepoHandler = async (ctx) => {
     if (result.status === "conflict")
       return errorResponse2(409, "ref_update_conflict", "Repository refs changed concurrently; retry.");
     return json5({
-      repository: toRepositoryDto(result.repo, originBase2(ctx)),
+      repository: await toRepositoryDto(ctx.db, access.auth.principal, result.repo, originBase2(ctx)),
       ...result.metadataPending ? { metadata_pending: true } : {}
     }, result.metadataPending ? 202 : 200);
   }
   const updated = await updateRepo(ctx.db, access.repo.id, input);
   if (!updated)
     return errorResponse2(404, "not_found", "Not Found");
-  return json5({ repository: await readRepositoryDto(ctx.env.BUCKET, updated, originBase2(ctx)) });
+  return json5({ repository: await readRepositoryDto(ctx.env.BUCKET, ctx.db, access.auth.principal, updated, originBase2(ctx)) });
 };
 var deleteRepoHandler = async (ctx) => {
   const access = await requireRepoAccess(ctx, "repo.admin", SCOPES.hostingAdmin);
@@ -11417,8 +11431,11 @@ function latestReviewVerdicts(rows, headSha, dismissStale, authorId) {
   for (const row of rows) {
     if (!row.reviewer_id || row.reviewer_id === authorId)
       continue;
-    if (dismissStale && row.commit_sha !== headSha)
+    if (dismissStale && row.state === "approved" && row.commit_sha !== headSha) {
+      if (latest.get(row.reviewer_id) === "changes_requested")
+        latest.delete(row.reviewer_id);
       continue;
+    }
     if (row.state === "approved" || row.state === "changes_requested") {
       latest.set(row.reviewer_id, row.state);
     } else if (row.state === "dismissed") {
@@ -13121,11 +13138,11 @@ async function authorizeTargetOwner(db, auth, ownerLogin) {
     throw error;
   }
 }
-async function memberDto(bucket, db, member, base) {
+async function memberDto(bucket, db, principal, member, base) {
   let parentFullName = null;
   if (member.forkOfId) {
     const parent = await getRepoById(db, member.forkOfId);
-    parentFullName = parent ? `${parent.ownerLogin}/${parent.name}` : null;
+    parentFullName = parent && await readable(db, principal, parent) ? `${parent.ownerLogin}/${parent.name}` : null;
   }
   const defaultBranch = await readRepositoryDefaultBranch(bucket, member.storageKey, member.defaultBranch);
   return { ...toRepositoryDtoFull(member, parentFullName, base), defaultBranch };
@@ -13236,11 +13253,11 @@ var networkHandler = async (ctx) => {
   for (const member of members) {
     if (!await readable(ctx.db, access.auth.principal, member))
       continue;
-    nodes.push(await memberDto(ctx.env.BUCKET, ctx.db, member, base));
+    nodes.push(await memberDto(ctx.env.BUCKET, ctx.db, access.auth.principal, member, base));
   }
   const rootReadable = await readable(ctx.db, access.auth.principal, root);
   return json5({
-    root: rootReadable ? nodes.find((member) => member.id === root.id) ?? await memberDto(ctx.env.BUCKET, ctx.db, root, base) : null,
+    root: rootReadable ? nodes.find((member) => member.id === root.id) ?? await memberDto(ctx.env.BUCKET, ctx.db, access.auth.principal, root, base) : null,
     repositories: nodes
   });
 };
