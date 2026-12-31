@@ -1213,6 +1213,36 @@ describe("pulls: approvals follow the change being merged", () => {
       expect((await merge(fx)).status).toBe(dismiss ? 403 : 200);
     }
   });
+
+  test("head updates keep a changes_requested verdict until its reviewer approves", async () => {
+    const fx = await launderingFixture({ required_reviews: 1, dismiss_stale_reviews: 1 });
+    expect((await api(fx, "PATCH", "/pulls/1", { base: "main" }, "taksrv_alice_w")).status).toBe(200);
+    expect((await api(fx, "PUT", "/collaborators/sub-carol", { role: "writer", bindingId: "binding_sub-carol" }, "taksrv_alice_a")).status).toBeLessThan(300);
+    const bucket = fx.handle.env.BUCKET as ObjectStoreBinding;
+    const push = async (parent: string, path: string) => {
+      const next = await addCommit(repositoryObjectStore(bucket, fx.repo), parent, [{ path, content: "x\n" }], `${path}\n`);
+      await setBranch(bucket, fx.repo, "feature", next);
+      return next;
+    };
+    const review = async (state: string, commitSha: string, token: string) => {
+      expect((await api(fx, "POST", "/pulls/1/reviews", { state, body: "r", commitSha }, token)).status).toBe(201);
+      await Bun.sleep(2); // verdict order follows created_at
+    };
+
+    await review("changes_requested", fx.head, "taksrv_bob_w");
+    const second = await push(fx.head, "second.txt");
+    await review("approved", second, "taksrv_carol_w");
+    const blocked = await merge(fx);
+    expect(blocked.status).toBe(403);
+    expect(blocked.body.error.code).toBe("changes_requested");
+
+    // Bob's approval lifts his request for good; going stale does not revive it.
+    await review("approved", second, "taksrv_bob_w");
+    const third = await push(second, "third.txt");
+    expect((await merge(fx)).body.error.code).toBe("review_required");
+    await review("approved", third, "taksrv_carol_w");
+    expect((await merge(fx)).status).toBe(200);
+  });
 });
 
 describe("pulls: every changed tree entry reaches CODEOWNERS and the diff", () => {

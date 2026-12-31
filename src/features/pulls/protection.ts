@@ -323,8 +323,8 @@ async function eligibleReviewerIds(
 
 /**
  * Reduce reviews to the latest verdict per reviewer. Authors never count.
- * When stale dismissal is enabled, only verdicts anchored to the current head
- * participate.
+ * Stale dismissal drops approvals of an older head. A request for changes keeps
+ * blocking until its reviewer approves, even if that approval is stale by now.
  */
 function latestReviewVerdicts(
   rows: readonly ReviewVerdictRow[],
@@ -338,7 +338,10 @@ function latestReviewVerdicts(
   const latest = new Map<string, string>();
   for (const row of rows) {
     if (!row.reviewer_id || row.reviewer_id === authorId) continue;
-    if (dismissStale && row.commit_sha !== headSha) continue;
+    if (dismissStale && row.state === "approved" && row.commit_sha !== headSha) {
+      if (latest.get(row.reviewer_id) === "changes_requested") latest.delete(row.reviewer_id);
+      continue;
+    }
     if (row.state === "approved" || row.state === "changes_requested") {
       latest.set(row.reviewer_id, row.state);
     } else if (row.state === "dismissed") {
