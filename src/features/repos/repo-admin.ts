@@ -172,7 +172,7 @@ const createRepoHandler: Route["handler"] = async (ctx) => {
   if (!result.ok) {
     return errorResponse(409, result.code, "Repository already exists.");
   }
-  return json({ repository: toRepositoryDto(result.repo, originBase(ctx)) }, 201);
+  return json({ repository: await toRepositoryDto(ctx.db!, identity.principal, result.repo, originBase(ctx)) }, 201);
 };
 
 /** `PATCH /api/v1/repos/:owner/:repo` — settings (maintainer+). */
@@ -221,13 +221,13 @@ const patchRepoHandler: Route["handler"] = async (ctx) => {
     if (result.status === "branch_not_found") return errorResponse(404, "branch_not_found", "Branch not found.");
     if (result.status === "conflict") return errorResponse(409, "ref_update_conflict", "Repository refs changed concurrently; retry.");
     return json({
-      repository: toRepositoryDto(result.repo, originBase(ctx)),
+      repository: await toRepositoryDto(ctx.db!, access.auth.principal, result.repo, originBase(ctx)),
       ...(result.metadataPending ? { metadata_pending: true } : {}),
     }, result.metadataPending ? 202 : 200);
   }
   const updated = await updateRepo(ctx.db!, access.repo.id, input);
   if (!updated) return errorResponse(404, "not_found", "Not Found");
-  return json({ repository: await readRepositoryDto(ctx.env.BUCKET, updated, originBase(ctx)) });
+  return json({ repository: await readRepositoryDto(ctx.env.BUCKET, ctx.db!, access.auth.principal, updated, originBase(ctx)) });
 };
 
 /** `DELETE /api/v1/repos/:owner/:repo` — tombstone + quarantine (owner). */

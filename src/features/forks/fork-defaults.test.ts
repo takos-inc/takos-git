@@ -12,6 +12,7 @@ const ROOT = "upstream/web", FORK = "devuser/web";
 const userInfo = interfaceUserInfoFetch({
   taksrv_fork_defaults: { subject: "fork-defaults-owner", scope: SCOPES.hostingWrite },
   taksrv_fork_defaults_read: { subject: "fork-defaults-owner", scope: SCOPES.hostingRead },
+  taksrv_fork_defaults_admin: { subject: "fork-defaults-owner", scope: SCOPES.hostingAdmin },
   taksrv_fork_outsider: { subject: "fork-defaults-outsider", scope: SCOPES.hostingRead },
 });
 
@@ -132,6 +133,40 @@ describe("fork DTO defaults follow authoritative refs", () => {
     expect(body.root).toBeNull();
     expect(body.repositories.map(r => r.fullName)).toEqual([FORK]);
     expect(rootReads).not.toContain(`git/v2/refs/${ROOT}.json`);
+  });
+
+  test("names the upstream only to viewers who can read it", async () => {
+    const f = await fixture();
+    expect((await f.create()).status).toBe(201);
+    const forkOf = async (token: string) => {
+      const seen: Record<string, string | null | undefined> = {};
+      for (const [view, path] of [["info", `/${FORK}`], ["list", ""], ["network", `/${FORK}/network`]] as const) {
+        const response = await f.request("GET", `/api/v1/repos${path}`, undefined, token);
+        expect(response.status).toBe(200);
+        const body = await response.json() as { repository?: RepositoryDto; repositories?: RepositoryDto[] };
+        seen[view] = (body.repository ?? body.repositories?.find(r => r.fullName === FORK))?.forkOf;
+      }
+      return seen;
+    };
+    const named = { info: ROOT, list: ROOT, network: ROOT }, hidden = { info: null, list: null, network: null };
+    expect(await forkOf("taksrv_fork_outsider")).toEqual(named);
+
+    await f.handle.db.run("UPDATE repositories SET visibility='private' WHERE storage_key=?", [ROOT]);
+    expect(await forkOf("taksrv_fork_outsider")).toEqual(hidden);
+    // The fork's own owner lost access too, including in settings responses.
+    expect(await forkOf("taksrv_fork_defaults_read")).toEqual(hidden);
+    for (const body of [{ description: "d" }, { defaultBranch: "main" }]) {
+      const patched = await f.request("PATCH", `/api/v1/repos/${FORK}`, body, "taksrv_fork_defaults_admin");
+      expect(patched.status).toBe(200);
+      expect((await patched.json() as { repository: RepositoryDto }).repository.forkOf).toBeNull();
+    }
+
+    const forkOwner = await f.handle.db.queryOne<{ id: string }>(
+      "SELECT o.principal_id AS id FROM repositories r JOIN owners o ON o.id=r.owner_id WHERE r.storage_key=?", [FORK]);
+    await f.handle.db.run(
+      "INSERT INTO repo_collaborators (repo_id,principal_id,role,created_at) SELECT id,?,'reader',0 FROM repositories WHERE storage_key=?",
+      [forkOwner!.id, ROOT]);
+    expect(await forkOf("taksrv_fork_defaults_read")).toEqual(named);
   });
 
   test("network root and its member share one observed default when a later writer changes it", async () => {

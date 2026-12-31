@@ -9,7 +9,7 @@
  * back its empty R2 refs-doc (no ref advance, no data loss).
  */
 
-import { effectiveRole } from "../../auth/acl.ts";
+import { effectiveRole, type RepoAclRow } from "../../auth/acl.ts";
 import type {
   Principal,
   RepositoryDto,
@@ -42,7 +42,8 @@ export interface RepoRow {
   readonly description: string | null;
   readonly visibility: Visibility;
   readonly defaultBranch: string;
-  readonly forkParent: string | null;
+  /** Not every reader of the fork may see this: serialize through `toRepositoryDto`. */
+  readonly forkParent: RepoAclRow | null;
   readonly isArchived: boolean;
   readonly isTemplate: boolean;
   readonly pushedAt: number | null;
@@ -64,8 +65,13 @@ interface RawRepoFullRow {
   visibility: string;
   default_branch: string;
   fork_of_id: string | null;
+  fork_owner_id: string | null;
   fork_owner_login: string | null;
+  fork_owner_type: string | null;
+  fork_owner_principal_id: string | null;
   fork_name: string | null;
+  fork_visibility: string | null;
+  fork_default_branch: string | null;
   is_archived: number;
   is_template: number;
   pushed_at: number | null;
@@ -81,10 +87,13 @@ const REPO_SELECT = `
          r.generation, r.lifecycle_state,
          r.created_at, r.updated_at,
          o.login AS owner_login, o.type AS owner_type, o.principal_id AS owner_principal_id,
-         po.login AS fork_owner_login, pr.name AS fork_name
+         pr.owner_id AS fork_owner_id, po.login AS fork_owner_login,
+         po.type AS fork_owner_type, po.principal_id AS fork_owner_principal_id,
+         pr.name AS fork_name, pr.visibility AS fork_visibility,
+         pr.default_branch AS fork_default_branch
     FROM repositories r
     JOIN owners o ON o.id = r.owner_id
-    LEFT JOIN repositories pr ON pr.id = r.fork_of_id
+    LEFT JOIN repositories pr ON pr.id = r.fork_of_id AND pr.lifecycle_state = 'active'
     LEFT JOIN owners po ON po.id = pr.owner_id`;
 
 function normalizeVisibility(value: string): Visibility {
@@ -108,8 +117,17 @@ function toRepoRow(row: RawRepoFullRow): RepoRow {
     visibility: normalizeVisibility(row.visibility),
     defaultBranch: row.default_branch,
     forkParent:
-      row.fork_owner_login && row.fork_name
-        ? `${row.fork_owner_login}/${row.fork_name}`
+      row.fork_of_id && row.fork_owner_id && row.fork_owner_login && row.fork_name
+        ? {
+            id: row.fork_of_id,
+            ownerId: row.fork_owner_id,
+            ownerLogin: row.fork_owner_login,
+            ownerType: row.fork_owner_type === "org" ? "org" : "user",
+            ownerPrincipalId: row.fork_owner_principal_id,
+            name: row.fork_name,
+            visibility: normalizeVisibility(row.fork_visibility ?? "private"),
+            defaultBranch: row.fork_default_branch ?? "",
+          }
         : null,
     isArchived: row.is_archived !== 0,
     isTemplate: row.is_template !== 0,
@@ -130,7 +148,16 @@ export function cloneUrlFor(originBase: string, storageKey: string): string {
   return `${base}/git/${encodedRepoPath(storageKey)}.git`;
 }
 
-export function toRepositoryDto(row: RepoRow, originBase: string): RepositoryDto {
+/** Serialize for `principal`; `forkOf` is null unless they can read the upstream. */
+export async function toRepositoryDto(
+  db: DbClient,
+  principal: Principal,
+  row: RepoRow,
+  originBase: string,
+): Promise<RepositoryDto> {
+  const parent = row.forkParent;
+  const parentReadable =
+    parent !== null && (await effectiveRole(db, principal, parent)) !== null;
   return {
     id: row.id,
     owner: row.ownerLogin,
@@ -141,7 +168,7 @@ export function toRepositoryDto(row: RepoRow, originBase: string): RepositoryDto
     description: row.description,
     isArchived: row.isArchived,
     isTemplate: row.isTemplate,
-    forkOf: row.forkParent,
+    forkOf: parentReadable ? `${parent.ownerLogin}/${parent.name}` : null,
     cloneUrl: cloneUrlFor(originBase, row.storageKey),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -160,11 +187,13 @@ export async function readRepositoryDefaultBranch(
 
 export async function readRepositoryDto(
   bucket: ObjectStoreBinding,
+  db: DbClient,
+  principal: Principal,
   row: RepoRow,
   originBase: string,
 ): Promise<RepositoryDto> {
   const defaultBranch = await readRepositoryDefaultBranch(bucket, row.storageKey, row.defaultBranch);
-  return { ...toRepositoryDto(row, originBase), defaultBranch };
+  return { ...(await toRepositoryDto(db, principal, row, originBase)), defaultBranch };
 }
 
 export async function getRepoRow(

@@ -159,17 +159,20 @@ async function authorizeTargetOwner(
   }
 }
 
-/** Map a fork-network member to a DTO (its parent is resolved for `forkOf`). */
+/** Map a fork-network member to a DTO (`forkOf` names only a parent `principal` can read). */
 async function memberDto(
   bucket: ObjectStoreBinding,
   db: DbClient,
+  principal: Principal,
   member: RepoFullRow,
   base: string,
 ): Promise<RepositoryDto> {
   let parentFullName: string | null = null;
   if (member.forkOfId) {
     const parent = await getRepoById(db, member.forkOfId);
-    parentFullName = parent ? `${parent.ownerLogin}/${parent.name}` : null;
+    parentFullName = parent && (await readable(db, principal, parent))
+      ? `${parent.ownerLogin}/${parent.name}`
+      : null;
   }
   const defaultBranch = await readRepositoryDefaultBranch(bucket, member.storageKey, member.defaultBranch);
   return { ...toRepositoryDtoFull(member, parentFullName, base), defaultBranch };
@@ -320,11 +323,11 @@ const networkHandler: Route["handler"] = async (ctx) => {
   const nodes: RepositoryDto[] = [];
   for (const member of members) {
     if (!(await readable(ctx.db!, access.auth.principal, member))) continue;
-    nodes.push(await memberDto(ctx.env.BUCKET, ctx.db!, member, base));
+    nodes.push(await memberDto(ctx.env.BUCKET, ctx.db!, access.auth.principal, member, base));
   }
   const rootReadable = await readable(ctx.db!, access.auth.principal, root);
   return json({
-    root: rootReadable ? nodes.find(member => member.id === root.id) ?? await memberDto(ctx.env.BUCKET, ctx.db!, root, base) : null,
+    root: rootReadable ? nodes.find(member => member.id === root.id) ?? await memberDto(ctx.env.BUCKET, ctx.db!, access.auth.principal, root, base) : null,
     repositories: nodes,
   });
 };

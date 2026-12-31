@@ -189,7 +189,7 @@ async function handleInfo(ctx: RouteContext, access: RepoAccess): Promise<Respon
   const row = await getRepoRow(ctx.db!, access.repo.ownerLogin, access.repo.name);
   if (!row) return errorResponse(404, "not_found", "Not Found");
   const counts = await repoRefCounts(ctx.env.BUCKET, row.storageKey);
-  const dto: RepositoryDto = toRepositoryDto(row, originBase(ctx));
+  const dto: RepositoryDto = await toRepositoryDto(ctx.db!, access.auth.principal, row, originBase(ctx));
   return json({ repository: { ...dto, ...counts, defaultBranch: counts.defaultBranch ?? row.defaultBranch } });
 }
 
@@ -598,7 +598,7 @@ export const listReposHandler: Route["handler"] = async (ctx) => {
   const page = await listReadableRepos(ctx.db!, identity.principal, { limit, cursor });
   const base = originBase(ctx);
   return json({
-    repositories: await Promise.all(page.repos.map(repo => readRepositoryDto(ctx.env.BUCKET, repo, base))),
+    repositories: await Promise.all(page.repos.map(repo => readRepositoryDto(ctx.env.BUCKET, ctx.db!, identity.principal, repo, base))),
     nextCursor: page.nextCursor,
   });
 };
