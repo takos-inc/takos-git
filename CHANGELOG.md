@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.6.2 — Branch policy and deletion authority
+
+- Direct pushes and fork syncs are refused on branches whose protection rule
+  requires code-owner review or status checks, not only required reviews.
+- Creating a fork now requires a credential with hosting write scope.
+- Deleting a repository over MCP requires the repository owner's identity; a
+  capsule token or an install without the metadata database cannot delete.
+- The Edge v2 module pins the rebuilt Worker by commit and SHA-256.
+
 ## v0.5.1 — Capsule Source Options
 
 - Publish the optional provider-neutral deployment chooser for the existing
