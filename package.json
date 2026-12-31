@@ -1,6 +1,6 @@
 {
   "name": "takos-git",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "private": true,
   "type": "module",
   "description": "Standalone Git Smart HTTP service (installable Capsule).",

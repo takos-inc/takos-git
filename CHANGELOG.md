@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.6.3 — Approvals and code owners cover the actual change
+
+- Changing a pull request's base branch dismisses its approvals, and approvals
+  kept by earlier versions after such a change no longer count. Ask for a new
+  approval after changing the base; requests for changes stay in effect.
+- A review written against the previous base is refused with `base_changed`.
+- Pull request and commit diffs show symlinks, submodule pointers and file mode
+  changes, and CODEOWNERS and Actions `paths` filters now include them.
+- A new personal owner name can no longer equal another person's sign-in
+  subject, and such a name no longer satisfies a CODEOWNERS entry for a subject
+  who can review the repository. Existing owner names and repositories are kept.
+- The Edge v2 module pins the rebuilt Worker by commit and SHA-256.
+
 ## v0.6.2 — Branch policy and deletion authority
 
 - Direct pushes and fork syncs are refused on branches whose protection rule
