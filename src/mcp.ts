@@ -489,7 +489,7 @@ export async function handleMcp(
     return jsonRpcResult(body.id, {
       protocolVersion: MCP_PROTOCOL_VERSION,
       capabilities: { tools: {} },
-      serverInfo: { name: "takos-git", version: "0.6.3" },
+      serverInfo: { name: "takos-git", version: "0.6.4" },
     });
   }
   if (body.method === "notifications/initialized")

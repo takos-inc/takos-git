@@ -98,41 +98,36 @@ function concatBytes(...arrays) {
 // src/git/object.ts
 var TEXT_ENCODER = new TextEncoder;
 var TEXT_DECODER = new TextDecoder;
+var NAME_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
+var BYTE_DECODER = new TextDecoder("windows-1252");
+var SLASH = TEXT_ENCODER.encode("/");
 function encodeBlob(content) {
   const header = TEXT_ENCODER.encode(`blob ${content.length}\x00`);
   return concatBytes(header, content);
 }
 function encodeTree(entries) {
-  const sorted = [...entries].sort((a, b) => {
-    const aName = a.mode === "40000" || a.mode === "040000" ? a.name + "/" : a.name;
-    const bName = b.mode === "40000" || b.mode === "040000" ? b.name + "/" : b.name;
-    return aName < bName ? -1 : aName > bName ? 1 : 0;
-  });
-  const parts = [];
-  for (const entry of sorted) {
-    const mode = entry.mode.replace(/^0+/, "");
-    const entryHeader = TEXT_ENCODER.encode(`${mode} ${entry.name}\x00`);
-    const shaBytes = hexToBytes(entry.sha);
-    parts.push(entryHeader, shaBytes);
-  }
-  const content = concatBytes(...parts);
+  const content = encodeTreeContent(entries);
   const header = TEXT_ENCODER.encode(`tree ${content.length}\x00`);
   return concatBytes(header, content);
 }
 function encodeTreeContent(entries) {
-  const sorted = [...entries].sort((a, b) => {
-    const aName = a.mode === "40000" || a.mode === "040000" ? a.name + "/" : a.name;
-    const bName = b.mode === "40000" || b.mode === "040000" ? b.name + "/" : b.name;
-    return aName < bName ? -1 : aName > bName ? 1 : 0;
-  });
-  const parts = [];
-  for (const entry of sorted) {
+  const parts = entries.map((entry) => {
     const mode = entry.mode.replace(/^0+/, "");
-    const entryHeader = TEXT_ENCODER.encode(`${mode} ${entry.name}\x00`);
-    const shaBytes = hexToBytes(entry.sha);
-    parts.push(entryHeader, shaBytes);
+    return {
+      key: TEXT_ENCODER.encode(mode === "40000" ? `${entry.name}/` : entry.name),
+      bytes: concatBytes(TEXT_ENCODER.encode(`${mode} ${entry.name}\x00`), hexToBytes(entry.sha))
+    };
+  });
+  parts.sort((a, b) => compareBytes(a.key, b.key));
+  return concatBytes(...parts.map((part) => part.bytes));
+}
+function compareBytes(a, b) {
+  const length = Math.min(a.length, b.length);
+  for (let i = 0;i < length; i++) {
+    if (a[i] !== b[i])
+      return a[i] - b[i];
   }
-  return concatBytes(...parts);
+  return a.length - b.length;
 }
 function formatSignature(prefix, sig) {
   return `${prefix} ${sig.name} <${sig.email}> ${sig.timestamp} ${sig.tzOffset}`;
@@ -202,25 +197,85 @@ function decodeObject(raw) {
   }
   return { type, content };
 }
-function decodeTree(content) {
+
+class MalformedTreeError extends Error {
+  constructor(problem) {
+    super(`malformed tree: ${problem}`);
+    this.name = "MalformedTreeError";
+  }
+}
+var TREE_ENTRY_MODE = /^(?:40000|100[0-7]{3}|120000|160000)$/u;
+var HFS_IGNORED = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/gu;
+function isDotGit(name) {
+  if (name.replace(HFS_IGNORED, "").toLowerCase() === ".git")
+    return true;
+  return name.split("\\").some((part) => /^(?:\.git|git~1)[ .]*(?::|$)/iu.test(part));
+}
+function nameProblem(name) {
+  if (name === "")
+    return "empty entry name";
+  if (name.includes("/"))
+    return "entry name contains a slash";
+  if (name === "." || name === ".." || isDotGit(name)) {
+    return "reserved entry name";
+  }
+  return null;
+}
+function parseTree(content) {
   const entries = [];
+  const names = new Set;
+  let problem = null;
+  let misordered = false;
+  let previousKey = null;
   let offset = 0;
   while (offset < content.length) {
     const spaceIdx = content.indexOf(32, offset);
-    if (spaceIdx === -1)
+    const nullIdx = spaceIdx === -1 ? -1 : content.indexOf(0, spaceIdx + 1);
+    if (nullIdx === -1 || nullIdx + 21 > content.length) {
+      problem ??= "truncated entry";
       break;
-    const mode = TEXT_DECODER.decode(content.subarray(offset, spaceIdx));
-    const normalizedMode = mode.padStart(6, "0");
-    const nullIdx = content.indexOf(0, spaceIdx + 1);
-    if (nullIdx === -1)
-      break;
-    const name = TEXT_DECODER.decode(content.subarray(spaceIdx + 1, nullIdx));
+    }
+    const mode = TEXT_DECODER.decode(content.subarray(offset, spaceIdx)).replace(/^0+/u, "");
+    if (!TREE_ENTRY_MODE.test(mode))
+      problem ??= "invalid entry mode";
+    const nameBytes = content.subarray(spaceIdx + 1, nullIdx);
+    const name = NAME_DECODER.decode(nameBytes);
+    problem ??= nameProblem(name);
+    const byteName = BYTE_DECODER.decode(nameBytes);
+    if (names.has(byteName))
+      problem ??= "duplicate entry name";
+    names.add(byteName);
+    const key = mode === "40000" ? concatBytes(nameBytes, SLASH) : nameBytes;
+    if (previousKey && compareBytes(previousKey, key) > 0)
+      misordered = true;
+    previousKey = key;
     const shaBytes = content.subarray(nullIdx + 1, nullIdx + 21);
-    if (shaBytes.length < 20)
-      break;
-    const sha = hexFromBuffer(shaBytes.slice().buffer);
-    entries.push({ mode: normalizedMode, name, sha });
+    const sha = bytesToHex(shaBytes);
+    entries.push({ mode: mode.padStart(6, "0"), name, sha });
     offset = nullIdx + 21;
+  }
+  return { entries, problem, misordered };
+}
+function decodeTree(content) {
+  return parseTree(content).entries;
+}
+function assertCanonicalTree(content) {
+  const { problem, misordered } = parseTree(content);
+  if (problem)
+    throw new MalformedTreeError(problem);
+  if (misordered)
+    throw new MalformedTreeError("entries are not sorted");
+}
+function isLegacyOrder(entries) {
+  const key = (entry) => entry.mode === "040000" ? `${entry.name}/` : entry.name;
+  return entries.every((entry, i) => i === 0 || key(entries[i - 1]) < key(entry));
+}
+function decodeStoredTree(content) {
+  const { entries, problem, misordered } = parseTree(content);
+  if (problem)
+    throw new MalformedTreeError(problem);
+  if (misordered && !isLegacyOrder(entries)) {
+    throw new MalformedTreeError("entries are not sorted");
   }
   return entries;
 }
@@ -375,6 +430,7 @@ async function putBlob(bucket, content) {
 }
 async function putTree(bucket, entries) {
   const treeContent = encodeTreeContent(entries);
+  assertCanonicalTree(treeContent);
   if (treeContent.byteLength > MAX_GIT_OBJECT_BYTES) {
     throw new GitResourceLimitError(`Git object exceeds the ${MAX_GIT_OBJECT_BYTES}-byte limit`);
   }
@@ -463,7 +519,7 @@ async function getTreeEntries(bucket, sha, maxBytes = MAX_GIT_OBJECT_BYTES) {
   const obj = await getObject(bucket, sha, maxBytes);
   if (!obj || obj.type !== "tree")
     return null;
-  return decodeTree(obj.content);
+  return decodeStoredTree(obj.content);
 }
 async function getCommitData(bucket, sha, maxBytes = MAX_GIT_OBJECT_BYTES) {
   const obj = await getObject(bucket, sha, maxBytes);
@@ -1966,7 +2022,7 @@ async function isAncestor(bucket, ancestor, descendant) {
   }
   return false;
 }
-async function validateTreeClosure(bucket, root, visited) {
+async function validateTreeClosure(bucket, root, visited, isPublished) {
   const queue = [root];
   while (queue.length > 0) {
     const sha = queue.pop();
@@ -1975,9 +2031,18 @@ async function validateTreeClosure(bucket, root, visited) {
     visited.add(sha);
     if (visited.size > MAX_REACHABLE_OBJECTS)
       throw new Error("object graph too large");
-    const entries = await getTreeEntries(bucket, sha);
-    if (!entries)
+    const tree = await getObject(bucket, sha);
+    if (tree?.type !== "tree")
       throw new Error("missing or invalid tree object");
+    let entries;
+    try {
+      entries = decodeStoredTree(tree.content);
+    } catch (error) {
+      if (!(error instanceof MalformedTreeError) || !await isPublished(sha)) {
+        throw error;
+      }
+      entries = decodeTree(tree.content);
+    }
     for (const entry of entries) {
       if (entry.mode === "160000")
         continue;
@@ -1989,7 +2054,7 @@ async function validateTreeClosure(bucket, root, visited) {
     }
   }
 }
-async function validateCommitClosure(bucket, root) {
+async function validateCommitClosure(bucket, root, isPublished) {
   const commits = [root];
   const visitedCommits = new Set;
   const visitedTrees = new Set;
@@ -2004,7 +2069,7 @@ async function validateCommitClosure(bucket, root) {
     const commit = await getCommitData(bucket, sha);
     if (!commit)
       throw new Error("branch target is not a valid commit");
-    await validateTreeClosure(bucket, commit.tree, visitedTrees);
+    await validateTreeClosure(bucket, commit.tree, visitedTrees, isPublished);
     commits.push(...commit.parents);
   }
 }
@@ -2063,6 +2128,11 @@ async function handleReceivePack(bucket, repo, requestBody, hooks) {
       }
     }
   }
+  let published;
+  const isPublished = async (sha) => {
+    published ??= collectReachableObjects(objectStore, [...currentRefs.values()], new Set).then((shas) => new Set(shas));
+    return (await published).has(sha);
+  };
   const validatedTagObjects = new Set;
   let remainingTagObjects = MAX_REACHABLE_OBJECTS;
   try {
@@ -2073,6 +2143,16 @@ async function handleReceivePack(bucket, repo, requestBody, hooks) {
       const objects = await readPack(receive.pack, {
         resolveExternalBase: async (sha) => (await getObject(objectStore, sha))?.content ?? null
       });
+      for (const object of objects) {
+        if (object.type !== "tree")
+          continue;
+        try {
+          assertCanonicalTree(object.content);
+        } catch (error) {
+          if (!await objectExists(objectStore, object.sha))
+            throw error;
+        }
+      }
       for (const object of objects) {
         const storedSha = await putObject(objectStore, object.type, object.content);
         if (storedSha !== object.sha)
@@ -2086,7 +2166,7 @@ async function handleReceivePack(bucket, repo, requestBody, hooks) {
         throw new Error("new ref target is missing");
       }
       if (command.name.startsWith("refs/heads/")) {
-        await validateCommitClosure(objectStore, command.newSha);
+        await validateCommitClosure(objectStore, command.newSha, isPublished);
         if (command.oldSha !== ZERO_OID && !await isAncestor(objectStore, command.oldSha, command.newSha) && !forceAllowed.has(command.name)) {
           throw new Error("non-fast-forward branch update");
         }
@@ -3700,7 +3780,7 @@ async function handleMcp(request, env, interfaceUserInfoFetch) {
     return jsonRpcResult(body.id, {
       protocolVersion: MCP_PROTOCOL_VERSION,
       capabilities: { tools: {} },
-      serverInfo: { name: "takos-git", version: "0.6.3" }
+      serverInfo: { name: "takos-git", version: "0.6.4" }
     });
   }
   if (body.method === "notifications/initialized")
@@ -4507,16 +4587,23 @@ class RouteRegistry {
       }
     }
     const scope = input.scope ?? inlineScope();
-    const response = await matched.def.handler({
-      request: input.request,
-      url,
-      env: input.env,
-      params,
-      auth: auth.ctx,
-      db: auth.db,
-      scope,
-      ...input.interfaceUserInfoFetch ? { interfaceUserInfoFetch: input.interfaceUserInfoFetch } : {}
-    });
+    let response;
+    try {
+      response = await matched.def.handler({
+        request: input.request,
+        url,
+        env: input.env,
+        params,
+        auth: auth.ctx,
+        db: auth.db,
+        scope,
+        ...input.interfaceUserInfoFetch ? { interfaceUserInfoFetch: input.interfaceUserInfoFetch } : {}
+      });
+    } catch (error) {
+      if (!(error instanceof MalformedTreeError))
+        throw error;
+      response = errorResponse(409, "malformed_tree", "This content includes a malformed Git tree. Rewrite the commit that introduced it, then push again.");
+    }
     if (!input.scope)
       await scope.settled();
     return response;
@@ -6142,10 +6229,9 @@ function isValidGitPath(path) {
   return segments.length > 0 && segments.every(isValidGitPathSegment);
 }
 function assertValidGitPath(path) {
-  const normalized = path.trim();
-  if (!isValidGitPath(normalized))
+  if (!isValidGitPath(path))
     throw new Error(`Invalid git path: ${path}`);
-  return normalized;
+  return path;
 }
 async function createTree(bucket, entries) {
   return putTree(bucket, entries);
@@ -6168,7 +6254,10 @@ async function getEntryAtPath(bucket, rootTreeSha, path, options) {
     const entries = await getTreeEntries(bucket, currentTreeSha, options?.maxTreeBytes);
     if (!entries)
       return null;
-    const entry = entries.find((e) => e.name === part);
+    const matches = entries.filter((e) => e.name === part);
+    if (matches.length > 1)
+      throw new MalformedTreeError("ambiguous entry name");
+    const entry = matches[0];
     if (!entry)
       return null;
     const isDir = entry.mode === "040000" || entry.mode === "40000";
@@ -6212,6 +6301,9 @@ async function buildTreeFromPaths(bucket, files) {
       current = next;
     }
     const fileName = parts[parts.length - 1];
+    if (current.entries.has(fileName)) {
+      throw new Error(`Path conflict at ${validPath}`);
+    }
     current.entries.set(fileName, {
       mode: file.mode || FILE_MODES.REGULAR_FILE,
       name: fileName,
@@ -6247,11 +6339,14 @@ async function flattenTree(bucket, treeSha, basePath = "", options) {
       return;
     visited.add(currentTreeSha);
     const entries = await getTreeEntries(bucket, currentTreeSha);
-    if (!entries) {
-      visited.delete(currentTreeSha);
-      return;
-    }
+    if (!entries)
+      throw new Error(`tree object is missing: ${currentTreeSha}`);
+    const names = new Set;
     for (const entry of entries) {
+      if (names.has(entry.name)) {
+        throw new MalformedTreeError("ambiguous entry name");
+      }
+      names.add(entry.name);
       counters.entries++;
       if (counters.entries > maxEntries) {
         throw new Error(`Tree flatten entry limit exceeded (max ${maxEntries})`);
@@ -6273,6 +6368,32 @@ async function flattenTree(bucket, treeSha, basePath = "", options) {
   }
   await walk(treeSha, basePath, 0);
   return files;
+}
+async function assertChangedTreesWellFormed(bucket, baseTreeSha, headTreeSha) {
+  const checked = new Set;
+  const queue = [
+    { head: headTreeSha, base: baseTreeSha }
+  ];
+  while (queue.length > 0) {
+    const { head, base } = queue.pop();
+    if (head === base || checked.has(head))
+      continue;
+    checked.add(head);
+    if (checked.size > MAX_REACHABLE_OBJECTS) {
+      throw new Error("tree graph too large");
+    }
+    const entries = await getTreeEntries(bucket, head);
+    if (!entries)
+      throw new Error(`tree object is missing: ${head}`);
+    const directories = entries.filter((e) => e.mode === FILE_MODES.DIRECTORY);
+    if (directories.length === 0)
+      continue;
+    const baseObject = base ? await getObject(bucket, base) : null;
+    const baseDirectories = new Map((baseObject?.type === "tree" ? decodeTree(baseObject.content) : []).filter((e) => e.mode === FILE_MODES.DIRECTORY).map((e) => [e.name, e.sha]));
+    for (const entry of directories) {
+      queue.push({ head: entry.sha, base: baseDirectories.get(entry.name) ?? null });
+    }
+  }
 }
 
 // src/git/merge-base.ts
@@ -10887,6 +11008,15 @@ async function performMerge(params) {
     } });
   }
   const canFastForward = await isAncestor2(objects, baseSha, headSha);
+  if (canFastForward) {
+    const [baseCommit, headCommit] = await Promise.all([
+      getCommitData(objects, baseSha),
+      getCommitData(objects, headSha)
+    ]);
+    if (!baseCommit || !headCommit)
+      return fail(500, "commit_unreadable", "Failed to load commits for merge.");
+    await assertChangedTreesWellFormed(objects, baseCommit.tree, headCommit.tree);
+  }
   let target;
   if (canFastForward && method !== "squash") {
     target = { ok: true, newBaseSha: headSha };
@@ -10985,10 +11115,10 @@ function normalizeResolutions(input) {
     if (!raw || typeof raw !== "object")
       return { ok: false, message: "Invalid resolution entry." };
     const entry = raw;
-    if (typeof entry.path !== "string" || !isValidGitPath(entry.path.trim())) {
+    if (typeof entry.path !== "string" || !isValidGitPath(entry.path)) {
       return { ok: false, message: "Invalid resolution path." };
     }
-    const path = entry.path.trim();
+    const path = entry.path;
     if (seen.has(path))
       return { ok: false, message: `Duplicate resolution path: ${path}` };
     seen.add(path);

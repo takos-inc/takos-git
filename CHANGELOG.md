@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.6.4 — Every path in a tree names one entry
+
+- Pushes with a malformed Git tree are refused: repeated names, a file and a
+  directory of one name, wrong order, truncated data, invalid modes, and names
+  such as `..`, `.git` or names containing a slash. Trees that Git accepts by
+  default from older tools, with zero-padded modes, old permission bits or names
+  that are not UTF-8, are still accepted.
+- Diffs, CODEOWNERS and all merge methods refuse a malformed tree that an earlier
+  version stored, instead of showing part of it. The API returns
+  `409 malformed_tree`; code-owner checks return `codeowners_unreadable`. Such
+  history can still be cloned, and branches containing it accept a repairing push.
+- File names that differ only by surrounding whitespace or a byte-order mark are
+  shown and merged as separate files.
+- Merges order non-ASCII file names the way Git does.
+- After updating, review pull requests merged by earlier versions if people you
+  do not fully trust can push: `git fsck` on a fresh clone reports malformed trees.
+- The Edge v2 module pins the rebuilt Worker by commit and SHA-256.
+
 ## v0.6.3 — Approvals and code owners cover the actual change
 
 - Changing a pull request's base branch dismisses its approvals, and approvals
