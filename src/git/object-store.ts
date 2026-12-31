@@ -17,9 +17,10 @@ import type {
 import { isValidSha } from "./git-objects.ts";
 import { concatBytes, sha1 } from "./sha1.ts";
 import {
+  assertCanonicalTree,
   decodeCommit,
   decodeObject,
-  decodeTree,
+  decodeStoredTree,
   encodeBlob,
   encodeCommit,
   encodeCommitContent,
@@ -140,6 +141,7 @@ export async function putTree(
   entries: TreeEntry[],
 ): Promise<string> {
   const treeContent = encodeTreeContent(entries);
+  assertCanonicalTree(treeContent);
   if (treeContent.byteLength > MAX_GIT_OBJECT_BYTES) {
     throw new GitResourceLimitError(
       `Git object exceeds the ${MAX_GIT_OBJECT_BYTES}-byte limit`,
@@ -286,6 +288,7 @@ export async function getBlob(
   return obj.content;
 }
 
+/** Entries of a stored tree. Throws `MalformedTreeError` instead of guessing. */
 export async function getTreeEntries(
   bucket: ObjectStoreBinding,
   sha: string,
@@ -293,7 +296,7 @@ export async function getTreeEntries(
 ): Promise<TreeEntry[] | null> {
   const obj = await getObject(bucket, sha, maxBytes);
   if (!obj || obj.type !== "tree") return null;
-  return decodeTree(obj.content);
+  return decodeStoredTree(obj.content);
 }
 
 export async function getCommitData(

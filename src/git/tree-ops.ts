@@ -7,7 +7,9 @@
 import type { ObjectStoreBinding } from "./types.ts";
 import type { TreeEntry } from "./git-objects.ts";
 import { FILE_MODES } from "./git-objects.ts";
-import { getBlob, getTreeEntries, putBlob, putTree } from "./object-store.ts";
+import { decodeTree, MalformedTreeError } from "./object.ts";
+import { MAX_REACHABLE_OBJECTS } from "./limits.ts";
+import { getBlob, getObject, getTreeEntries, putBlob, putTree } from "./object-store.ts";
 
 const DEFAULT_MAX_FLATTEN_DEPTH = 50;
 const DEFAULT_MAX_FLATTEN_ENTRIES = 100000;
@@ -45,10 +47,10 @@ export function isValidGitPath(path: string): boolean {
   return segments.length > 0 && segments.every(isValidGitPathSegment);
 }
 
+/** Never trims: `a` and `a ` are different files. */
 export function assertValidGitPath(path: string): string {
-  const normalized = path.trim();
-  if (!isValidGitPath(normalized)) throw new Error(`Invalid git path: ${path}`);
-  return normalized;
+  if (!isValidGitPath(path)) throw new Error(`Invalid git path: ${path}`);
+  return path;
 }
 
 export async function createTree(
@@ -97,7 +99,9 @@ export async function getEntryAtPath(
     );
     if (!entries) return null;
 
-    const entry = entries.find((e) => e.name === part);
+    const matches = entries.filter((e) => e.name === part);
+    if (matches.length > 1) throw new MalformedTreeError("ambiguous entry name");
+    const entry = matches[0];
     if (!entry) return null;
 
     const isDir = entry.mode === "040000" || entry.mode === "40000";
@@ -163,6 +167,9 @@ export async function buildTreeFromPaths(
     }
 
     const fileName = parts[parts.length - 1];
+    if (current.entries.has(fileName)) {
+      throw new Error(`Path conflict at ${validPath}`);
+    }
     current.entries.set(fileName, {
       mode: file.mode || FILE_MODES.REGULAR_FILE,
       name: fileName,
@@ -261,12 +268,15 @@ export async function flattenTree(
     visited.add(currentTreeSha);
 
     const entries = await getTreeEntries(bucket, currentTreeSha);
-    if (!entries) {
-      visited.delete(currentTreeSha);
-      return;
-    }
+    if (!entries) throw new Error(`tree object is missing: ${currentTreeSha}`);
 
+    const names = new Set<string>();
     for (const entry of entries) {
+      // Callers key these entries by path, so a repeated path would hide one.
+      if (names.has(entry.name)) {
+        throw new MalformedTreeError("ambiguous entry name");
+      }
+      names.add(entry.name);
       counters.entries++;
       if (counters.entries > maxEntries) {
         throw new Error(
@@ -297,6 +307,43 @@ export async function flattenTree(
 
   await walk(treeSha, basePath, 0);
   return files;
+}
+
+/**
+ * Refuse `headTreeSha` when a subtree it changes relative to `baseTreeSha` is
+ * malformed. A fast-forward lands the pushed tree as is, without the checks
+ * that rebuilding it in a merge would make.
+ */
+export async function assertChangedTreesWellFormed(
+  bucket: ObjectStoreBinding,
+  baseTreeSha: string,
+  headTreeSha: string,
+): Promise<void> {
+  const checked = new Set<string>();
+  const queue: Array<{ head: string; base: string | null }> = [
+    { head: headTreeSha, base: baseTreeSha },
+  ];
+  while (queue.length > 0) {
+    const { head, base } = queue.pop()!;
+    if (head === base || checked.has(head)) continue;
+    checked.add(head);
+    if (checked.size > MAX_REACHABLE_OBJECTS) {
+      throw new Error("tree graph too large");
+    }
+    const entries = await getTreeEntries(bucket, head);
+    if (!entries) throw new Error(`tree object is missing: ${head}`);
+    const directories = entries.filter((e) => e.mode === FILE_MODES.DIRECTORY);
+    if (directories.length === 0) continue;
+    const baseObject = base ? await getObject(bucket, base) : null;
+    const baseDirectories = new Map(
+      (baseObject?.type === "tree" ? decodeTree(baseObject.content) : [])
+        .filter((e) => e.mode === FILE_MODES.DIRECTORY)
+        .map((e) => [e.name, e.sha]),
+    );
+    for (const entry of directories) {
+      queue.push({ head: entry.sha, base: baseDirectories.get(entry.name) ?? null });
+    }
+  }
 }
 
 export async function createEmptyTree(

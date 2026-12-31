@@ -7,7 +7,7 @@
  * - commit: text format "tree <sha>\nparent <sha>\nauthor ...\ncommitter ...\n\n<message>"
  */
 
-import { concatBytes, hexFromBuffer, hexToBytes, sha1 } from "./sha1.ts";
+import { bytesToHex, concatBytes, hexToBytes, sha1 } from "./sha1.ts";
 import type {
   GitCommit,
   GitObjectType,
@@ -17,6 +17,11 @@ import type {
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
+// Names must decode one-to-one: the default decoder drops a leading byte-order mark.
+const NAME_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
+// windows-1252 maps all 256 bytes to distinct characters: a byte string as a Set key.
+const BYTE_DECODER = new TextDecoder("windows-1252");
+const SLASH = TEXT_ENCODER.encode("/");
 
 // --- Encoding ---
 
@@ -26,47 +31,34 @@ export function encodeBlob(content: Uint8Array): Uint8Array {
 }
 
 export function encodeTree(entries: TreeEntry[]): Uint8Array {
-  // Sort entries: git sorts by treating directory names as if they end with '/'
-  const sorted = [...entries].sort((a, b) => {
-    const aName =
-      a.mode === "40000" || a.mode === "040000" ? a.name + "/" : a.name;
-    const bName =
-      b.mode === "40000" || b.mode === "040000" ? b.name + "/" : b.name;
-    return aName < bName ? -1 : aName > bName ? 1 : 0;
-  });
-
-  const parts: Uint8Array[] = [];
-  for (const entry of sorted) {
-    // Git stores mode without leading zeros for trees (e.g., "40000" not "040000")
-    const mode = entry.mode.replace(/^0+/, "");
-    const entryHeader = TEXT_ENCODER.encode(`${mode} ${entry.name}\0`);
-    const shaBytes = hexToBytes(entry.sha);
-    parts.push(entryHeader, shaBytes);
-  }
-
-  const content = concatBytes(...parts);
+  const content = encodeTreeContent(entries);
   const header = TEXT_ENCODER.encode(`tree ${content.length}\0`);
   return concatBytes(header, content);
 }
 
 export function encodeTreeContent(entries: TreeEntry[]): Uint8Array {
-  const sorted = [...entries].sort((a, b) => {
-    const aName =
-      a.mode === "40000" || a.mode === "040000" ? a.name + "/" : a.name;
-    const bName =
-      b.mode === "40000" || b.mode === "040000" ? b.name + "/" : b.name;
-    return aName < bName ? -1 : aName > bName ? 1 : 0;
-  });
-
-  const parts: Uint8Array[] = [];
-  for (const entry of sorted) {
+  const parts = entries.map((entry) => {
+    // Git stores mode without leading zeros for trees (e.g., "40000" not "040000")
     const mode = entry.mode.replace(/^0+/, "");
-    const entryHeader = TEXT_ENCODER.encode(`${mode} ${entry.name}\0`);
-    const shaBytes = hexToBytes(entry.sha);
-    parts.push(entryHeader, shaBytes);
-  }
+    return {
+      // Git orders names by byte, treating directory names as if they end with '/'.
+      key: TEXT_ENCODER.encode(mode === "40000" ? `${entry.name}/` : entry.name),
+      bytes: concatBytes(
+        TEXT_ENCODER.encode(`${mode} ${entry.name}\0`),
+        hexToBytes(entry.sha),
+      ),
+    };
+  });
+  parts.sort((a, b) => compareBytes(a.key, b.key));
+  return concatBytes(...parts.map((part) => part.bytes));
+}
 
-  return concatBytes(...parts);
+function compareBytes(a: Uint8Array, b: Uint8Array): number {
+  const length = Math.min(a.length, b.length);
+  for (let i = 0; i < length; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return a.length - b.length;
 }
 
 function formatSignature(prefix: string, sig: GitSignature): string {
@@ -196,34 +188,122 @@ export function decodeObject(raw: Uint8Array): {
   return { type, content };
 }
 
-export function decodeTree(content: Uint8Array): TreeEntry[] {
+/** A tree whose entries do not name each path exactly once. */
+export class MalformedTreeError extends Error {
+  constructor(problem: string) {
+    super(`malformed tree: ${problem}`);
+    this.name = "MalformedTreeError";
+  }
+}
+
+export interface ParsedTree {
+  readonly entries: TreeEntry[];
+  /** Why the tree is refused, or null when it is well formed. */
+  readonly problem: string | null;
+  /** Names are not in Git's byte order. */
+  readonly misordered: boolean;
+}
+
+/** Any permission bits of a regular file are accepted, as Git does by default. */
+const TREE_ENTRY_MODE = /^(?:40000|100[0-7]{3}|120000|160000)$/u;
+const HFS_IGNORED = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/gu;
+
+/** Spellings that Git, HFS+ or NTFS resolve to the repository's own `.git`. */
+function isDotGit(name: string): boolean {
+  if (name.replace(HFS_IGNORED, "").toLowerCase() === ".git") return true;
+  return name
+    .split("\\")
+    .some((part) => /^(?:\.git|git~1)[ .]*(?::|$)/iu.test(part));
+}
+
+function nameProblem(name: string): string | null {
+  if (name === "") return "empty entry name";
+  if (name.includes("/")) return "entry name contains a slash";
+  if (name === "." || name === ".." || isDotGit(name)) {
+    return "reserved entry name";
+  }
+  return null;
+}
+
+/**
+ * Read every entry and report the first reason the tree is not well formed.
+ * The checks are those of `git fsck` that decide which file a path names.
+ * Zero-padded modes and names that are not UTF-8 exist in old repositories,
+ * are accepted by Git and are not a problem here.
+ */
+export function parseTree(content: Uint8Array): ParsedTree {
   const entries: TreeEntry[] = [];
+  const names = new Set<string>();
+  let problem: string | null = null;
+  let misordered = false;
+  let previousKey: Uint8Array | null = null;
   let offset = 0;
 
   while (offset < content.length) {
-    // Find space after mode
     const spaceIdx = content.indexOf(0x20, offset);
-    if (spaceIdx === -1) break;
+    const nullIdx = spaceIdx === -1 ? -1 : content.indexOf(0x00, spaceIdx + 1);
+    if (nullIdx === -1 || nullIdx + 21 > content.length) {
+      problem ??= "truncated entry";
+      break;
+    }
 
-    const mode = TEXT_DECODER.decode(content.subarray(offset, spaceIdx));
-    // Normalize mode to 6 chars
-    const normalizedMode = mode.padStart(6, "0");
+    const mode = TEXT_DECODER.decode(content.subarray(offset, spaceIdx)).replace(
+      /^0+/u,
+      "",
+    );
+    if (!TREE_ENTRY_MODE.test(mode)) problem ??= "invalid entry mode";
 
-    // Find null after name
-    const nullIdx = content.indexOf(0x00, spaceIdx + 1);
-    if (nullIdx === -1) break;
+    const nameBytes = content.subarray(spaceIdx + 1, nullIdx);
+    const name = NAME_DECODER.decode(nameBytes);
+    problem ??= nameProblem(name);
+    // Compare names by byte: distinct undecodable names are distinct files.
+    const byteName = BYTE_DECODER.decode(nameBytes);
+    if (names.has(byteName)) problem ??= "duplicate entry name";
+    names.add(byteName);
 
-    const name = TEXT_DECODER.decode(content.subarray(spaceIdx + 1, nullIdx));
+    const key =
+      mode === "40000" ? concatBytes(nameBytes, SLASH) : nameBytes;
+    if (previousKey && compareBytes(previousKey, key) > 0) misordered = true;
+    previousKey = key;
 
-    // Read 20-byte SHA
     const shaBytes = content.subarray(nullIdx + 1, nullIdx + 21);
-    if (shaBytes.length < 20) break;
-    const sha = hexFromBuffer(shaBytes.slice().buffer as ArrayBuffer);
-
-    entries.push({ mode: normalizedMode, name, sha });
+    const sha = bytesToHex(shaBytes);
+    entries.push({ mode: mode.padStart(6, "0"), name, sha });
     offset = nullIdx + 21;
   }
 
+  return { entries, problem, misordered };
+}
+
+/** Entries as stored, without judging them. Serves clones of what already exists. */
+export function decodeTree(content: Uint8Array): TreeEntry[] {
+  return parseTree(content).entries;
+}
+
+/** Refuse a tree that `git fsck` reports as an error. For objects entering a repository. */
+export function assertCanonicalTree(content: Uint8Array): void {
+  const { problem, misordered } = parseTree(content);
+  if (problem) throw new MalformedTreeError(problem);
+  if (misordered) throw new MalformedTreeError("entries are not sorted");
+}
+
+/** Whether misordered entries follow the UTF-16 order this service wrote before v0.6.4. */
+function isLegacyOrder(entries: readonly TreeEntry[]): boolean {
+  const key = (entry: TreeEntry) =>
+    entry.mode === "040000" ? `${entry.name}/` : entry.name;
+  return entries.every((entry, i) => i === 0 || key(entries[i - 1]) < key(entry));
+}
+
+/**
+ * Entries of a stored tree, refused when malformed. Merges made here before
+ * v0.6.4 could store another order; that order alone is still readable.
+ */
+export function decodeStoredTree(content: Uint8Array): TreeEntry[] {
+  const { entries, problem, misordered } = parseTree(content);
+  if (problem) throw new MalformedTreeError(problem);
+  if (misordered && !isLegacyOrder(entries)) {
+    throw new MalformedTreeError("entries are not sorted");
+  }
   return entries;
 }
 

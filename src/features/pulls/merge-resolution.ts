@@ -138,10 +138,10 @@ export function normalizeResolutions(
   for (const raw of input) {
     if (!raw || typeof raw !== "object") return { ok: false, message: "Invalid resolution entry." };
     const entry = raw as { path?: unknown; content?: unknown; delete?: unknown };
-    if (typeof entry.path !== "string" || !isValidGitPath(entry.path.trim())) {
+    if (typeof entry.path !== "string" || !isValidGitPath(entry.path)) {
       return { ok: false, message: "Invalid resolution path." };
     }
-    const path = entry.path.trim();
+    const path = entry.path;
     if (seen.has(path)) return { ok: false, message: `Duplicate resolution path: ${path}` };
     seen.add(path);
     const isDelete = entry.delete === true;

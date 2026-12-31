@@ -10,10 +10,16 @@ import type { ObjectStoreBinding } from "./git/types.ts";
 import {
   getCommitData,
   getObject,
-  getTreeEntries,
   objectExists,
   putObject,
 } from "./git/object-store.ts";
+import {
+  assertCanonicalTree,
+  decodeStoredTree,
+  decodeTree,
+  MalformedTreeError,
+} from "./git/object.ts";
+import type { TreeEntry } from "./git/git-objects.ts";
 import { readPack } from "./git/pack-reader.ts";
 import { writePackFromShas } from "./git/pack.ts";
 import { parsePktLines, PKT_FLUSH, pktLineString } from "./git/pack-common.ts";
@@ -368,6 +374,7 @@ async function validateTreeClosure(
   bucket: ObjectStoreBinding,
   root: string,
   visited: Set<string>,
+  isPublished: (sha: string) => Promise<boolean>,
 ): Promise<void> {
   const queue = [root];
   while (queue.length > 0) {
@@ -376,8 +383,18 @@ async function validateTreeClosure(
     visited.add(sha);
     if (visited.size > MAX_REACHABLE_OBJECTS)
       throw new Error("object graph too large");
-    const entries = await getTreeEntries(bucket, sha);
-    if (!entries) throw new Error("missing or invalid tree object");
+    const tree = await getObject(bucket, sha);
+    if (tree?.type !== "tree") throw new Error("missing or invalid tree object");
+    let entries: TreeEntry[];
+    try {
+      entries = decodeStoredTree(tree.content);
+    } catch (error) {
+      // History that earlier versions accepted must not block every later push.
+      if (!(error instanceof MalformedTreeError) || !(await isPublished(sha))) {
+        throw error;
+      }
+      entries = decodeTree(tree.content);
+    }
     for (const entry of entries) {
       if (entry.mode === "160000") continue;
       if (entry.mode === "040000" || entry.mode === "40000") {
@@ -392,6 +409,7 @@ async function validateTreeClosure(
 async function validateCommitClosure(
   bucket: ObjectStoreBinding,
   root: string,
+  isPublished: (sha: string) => Promise<boolean>,
 ): Promise<void> {
   const commits = [root];
   const visitedCommits = new Set<string>();
@@ -405,7 +423,7 @@ async function validateCommitClosure(
     }
     const commit = await getCommitData(bucket, sha);
     if (!commit) throw new Error("branch target is not a valid commit");
-    await validateTreeClosure(bucket, commit.tree, visitedTrees);
+    await validateTreeClosure(bucket, commit.tree, visitedTrees, isPublished);
     commits.push(...commit.parents);
   }
 }
@@ -536,6 +554,17 @@ export async function handleReceivePack(
     }
   }
 
+  // Computed only when a malformed tree is met: what the current refs reach.
+  let published: Promise<ReadonlySet<string>> | undefined;
+  const isPublished = async (sha: string): Promise<boolean> => {
+    published ??= collectReachableObjects(
+      objectStore,
+      [...currentRefs.values()],
+      new Set(),
+    ).then((shas) => new Set(shas));
+    return (await published).has(sha);
+  };
+
   const validatedTagObjects = new Set<string>();
   let remainingTagObjects = MAX_REACHABLE_OBJECTS;
   try {
@@ -550,6 +579,15 @@ export async function handleReceivePack(
         resolveExternalBase: async (sha) =>
           (await getObject(objectStore, sha))?.content ?? null,
       });
+      for (const object of objects) {
+        if (object.type !== "tree") continue;
+        try {
+          assertCanonicalTree(object.content);
+        } catch (error) {
+          // A tree stored earlier may be sent again; the closure check decides.
+          if (!(await objectExists(objectStore, object.sha))) throw error;
+        }
+      }
       for (const object of objects) {
         const storedSha = await putObject(
           objectStore,
@@ -566,7 +604,7 @@ export async function handleReceivePack(
         throw new Error("new ref target is missing");
       }
       if (command.name.startsWith("refs/heads/")) {
-        await validateCommitClosure(objectStore, command.newSha);
+        await validateCommitClosure(objectStore, command.newSha, isPublished);
         if (
           command.oldSha !== ZERO_OID &&
           !(await isAncestor(objectStore, command.oldSha, command.newSha)) &&

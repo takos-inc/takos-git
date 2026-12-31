@@ -22,6 +22,7 @@ import {
   authorizeRepo,
   upsertPrincipal,
 } from "./auth/acl.ts";
+import { MalformedTreeError } from "./git/object.ts";
 import {
   expiredBrowserSessionResponse,
   readBrowserSessionResult,
@@ -282,18 +283,28 @@ export class RouteRegistry {
     // No caller-supplied scope means no ExecutionContext upstream, so this
     // dispatch owns the background work and must drain it before answering.
     const scope = input.scope ?? inlineScope();
-    const response = await matched.def.handler({
-      request: input.request,
-      url,
-      env: input.env,
-      params,
-      auth: auth.ctx,
-      db: auth.db,
-      scope,
-      ...(input.interfaceUserInfoFetch
-        ? { interfaceUserInfoFetch: input.interfaceUserInfoFetch }
-        : {}),
-    });
+    let response: Response;
+    try {
+      response = await matched.def.handler({
+        request: input.request,
+        url,
+        env: input.env,
+        params,
+        auth: auth.ctx,
+        db: auth.db,
+        scope,
+        ...(input.interfaceUserInfoFetch
+          ? { interfaceUserInfoFetch: input.interfaceUserInfoFetch }
+          : {}),
+      });
+    } catch (error) {
+      if (!(error instanceof MalformedTreeError)) throw error;
+      response = errorResponse(
+        409,
+        "malformed_tree",
+        "This content includes a malformed Git tree. Rewrite the commit that introduced it, then push again.",
+      );
+    }
     if (!input.scope) await scope.settled();
     return response;
   }

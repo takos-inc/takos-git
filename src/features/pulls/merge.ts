@@ -20,6 +20,7 @@ import { commitMerge, pendingMerge, projectionComplete, pendingResult } from "./
 import { getCommitData, putCommit } from "../../git/object-store.ts";
 import { findMergeBase, isAncestor } from "../../git/merge-base.ts";
 import { mergeTrees3Way } from "../../git/merge.ts";
+import { assertChangedTreesWellFormed } from "../../git/tree-ops.ts";
 import type { GitCommit, GitSignature, MergeConflict } from "../../git/git-objects.ts";
 import type { PullRequestRow } from "./dto.ts";
 
@@ -230,6 +231,14 @@ export async function performMerge(params: PerformMergeParams): Promise<MergeRes
   }
 
   const canFastForward = await isAncestor(objects, baseSha, headSha);
+  if (canFastForward) {
+    const [baseCommit, headCommit] = await Promise.all([
+      getCommitData(objects, baseSha),
+      getCommitData(objects, headSha),
+    ]);
+    if (!baseCommit || !headCommit) return fail(500, "commit_unreadable", "Failed to load commits for merge.");
+    await assertChangedTreesWellFormed(objects, baseCommit.tree, headCommit.tree);
+  }
 
   let target: TargetResult;
   if (canFastForward && method !== "squash") {

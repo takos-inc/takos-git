@@ -13,7 +13,8 @@ import {
 import type { OAuthFetch } from "../../browser-auth.ts";
 import { repositoryObjectStore } from "../../git/repo-object-store.ts";
 import { readRepoRefs, writeRepoRefs } from "../../git/refs-store.ts";
-import { putBlob, putCommit, getCommitData } from "../../git/object-store.ts";
+import { putBlob, putCommit, putObject, getCommitData } from "../../git/object-store.ts";
+import { concatBytes, hexToBytes } from "../../git/sha1.ts";
 import { buildTreeFromPaths, flattenTree } from "../../git/tree-ops.ts";
 import type { GitSignature } from "../../git/git-objects.ts";
 import type { ObjectStoreBinding } from "../../git/types.ts";
@@ -1270,6 +1271,90 @@ describe("pulls: every changed tree entry reaches CODEOWNERS and the diff", () =
     expect(JSON.stringify(diff.body.files[1])).toContain(`Subproject commit ${GITLINK_A}`);
     expect(diff.body.files[1].newMode).toBe("160000");
   });
+});
+
+describe("pulls: a stored malformed or look-alike tree cannot hide a change", () => {
+  const RULES = "/.github/ @sub-carol\n";
+  const bytes = (value: string) => new TextEncoder().encode(value);
+  /** Store tree entries exactly as given: no sorting, no validation. */
+  const rawTree = (objects: ObjectStoreBinding, entries: Array<[mode: string, name: string, sha: string]>) =>
+    putObject(objects, "tree", concatBytes(...entries.flatMap(([mode, name, sha]) => [bytes(`${mode} ${name}\0`), hexToBytes(sha)])));
+
+  async function fixture(
+    build: (objects: ObjectStoreBinding, sha: { base: string; hidden: string; github: string }) => Promise<string>,
+    diverge = false,
+  ) {
+    const fx = await setupRepo({ bobWriter: true });
+    const bucket = fx.handle.env.BUCKET as ObjectStoreBinding;
+    const objects = repositoryObjectStore(bucket, fx.repo);
+    const base = await putBlob(objects, bytes(RULES));
+    const hidden = await putBlob(objects, bytes("# nobody\n"));
+    const github = await rawTree(objects, [["100644", "CODEOWNERS", base]]);
+    const commit = (tree: string, parents: string[]) =>
+      putCommit(objects, { tree, parents, author: SIG, committer: SIG, message: "m\n" });
+    const root = await commit(await rawTree(objects, [["40000", ".github", github]]), []);
+    const head = await commit(await build(objects, { base, hidden, github }), [root]);
+    const main = diverge ? await addCommit(objects, root, [{ path: "other.txt", content: "o\n" }], "other\n") : root;
+    await setBranch(bucket, fx.repo, "main", main);
+    await setBranch(bucket, fx.repo, "feature", head);
+    await protect(fx, { require_code_owner: 1 });
+    expect((await api(fx, "POST", "/pulls", { title: "PR", head: "feature", base: "main" }, "taksrv_alice_w")).status).toBe(201);
+    await api(fx, "POST", "/pulls/1/reviews", { state: "approved", commitSha: head }, "taksrv_bob_w");
+    return { ...fx, objects, bucket, main, base };
+  }
+
+  const malformed: Record<string, Parameters<typeof fixture>[0]> = {
+    "duplicate file": async (o, s) =>
+      rawTree(o, [["40000", ".github", await rawTree(o, [["100644", "CODEOWNERS", s.hidden], ["100644", "CODEOWNERS", s.base]])]]),
+    "duplicate directory": async (o, s) =>
+      rawTree(o, [["40000", ".github", await rawTree(o, [["100644", "CODEOWNERS", s.hidden]])], ["40000", ".github", s.github]]),
+    "file and directory of one name": async (o, s) =>
+      rawTree(o, [["100644", ".github", s.hidden], ["40000", ".github", s.github]]),
+    "name holding a path": async (o, s) =>
+      rawTree(o, [["40000", ".github", s.github], ["100644", ".github/CODEOWNERS", s.hidden]]),
+    "unreadable tail": async (o, s) =>
+      putObject(o, "tree", concatBytes(bytes("40000 .github\0"), hexToBytes(s.github), bytes("100644 tail"))),
+  };
+  for (const [name, build] of Object.entries(malformed)) {
+    for (const method of ["merge", "squash", "rebase"]) {
+      for (const owners of [true, false]) {
+        test(`${name}: no diff is claimed and ${method} is refused (${owners ? "code owners" : "no rule"})`, async () => {
+          const fx = await fixture(build);
+          if (!owners) await fx.handle.db.run("DELETE FROM branch_protection_rules", []);
+          for (const view of ["files", "diff"]) {
+            const shown = await api(fx, "GET", `/pulls/1/${view}`, undefined, "taksrv_alice_r");
+            expect(shown.status).toBe(409);
+            expect(shown.body.error.code).toBe("malformed_tree");
+          }
+          const merge = await api(fx, "POST", "/pulls/1/merge", { merge_method: method }, "taksrv_alice_w");
+          expect(merge.status).toBe(owners ? 403 : 409);
+          expect(merge.body.error.code).toBe(owners ? "codeowners_unreadable" : "malformed_tree");
+          expect((await readRepoRefs(fx.bucket, fx.repo)).refs.find((r) => r.name === "refs/heads/main")?.sha).toBe(fx.main);
+        });
+      }
+    }
+  }
+
+  test("a name that differs only by a byte-order mark is shown as its own file", async () => {
+    const fx = await fixture(async (o, s) =>
+      rawTree(o, [["40000", ".github", await rawTree(o, [["100644", "CODEOWNERS", s.hidden], ["100644", "\uFEFFCODEOWNERS", s.base]])]]));
+    const shown = await api(fx, "GET", "/pulls/1/files", undefined, "taksrv_alice_r");
+    expect(shown.body.files.map((f: { path: string }) => f.path).sort()).toEqual([".github/CODEOWNERS", ".github/\uFEFFCODEOWNERS"]);
+    expect((await api(fx, "POST", "/pulls/1/merge", { merge_method: "merge" }, "taksrv_alice_w")).body.error.code).toBe("code_owner_review_required");
+  });
+
+  for (const suffix of [" ", "\u00a0", "\uFEFF"]) {
+    test(`a merge keeps a name ending in U+${suffix.charCodeAt(0).toString(16)} apart from its look-alike`, async () => {
+      const fx = await fixture(async (o, s) =>
+        rawTree(o, [["40000", ".github", await rawTree(o, [["100644", "CODEOWNERS", s.base], ["100644", `CODEOWNERS${suffix}`, s.hidden]])]]), true);
+      await fx.handle.db.run("DELETE FROM branch_protection_rules", []);
+      expect((await api(fx, "POST", "/pulls/1/merge", { merge_method: "merge" }, "taksrv_alice_w")).status).toBe(200);
+      const tip = (await readRepoRefs(fx.bucket, fx.repo)).refs.find((r) => r.name === "refs/heads/main")!.sha;
+      const files = await flattenTree(fx.objects, (await getCommitData(fx.objects, tip))!.tree);
+      expect(files.find((f) => f.path === ".github/CODEOWNERS")?.sha).toBe(fx.base);
+      expect(files.map((f) => f.path).sort()).toEqual([".github/CODEOWNERS", `.github/CODEOWNERS${suffix}`, "other.txt"].sort());
+    });
+  }
 });
 
 describe("pulls: CODEOWNERS identities cannot be self-assigned", () => {

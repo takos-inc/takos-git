@@ -73,6 +73,9 @@ Per-repository refs documents with conditional ETag CAS writes remain the atomic
 
 - An approval counts only for the base branch it was given for. Changing a PR's base dismisses its approvals; a request for changes stays until its reviewer lifts it. New commits on the head dismiss approvals when the rule sets `dismissStaleReviews`, which is off by default.
 - PR and commit diffs list every changed tree entry, including symlinks, submodules and mode-only changes, with `oldMode`/`newMode`. CODEOWNERS is evaluated over the same list.
+- Every path in a tree must name one entry. A push is refused with `malformed tree` when a new tree repeats a name (also as a file and a directory), is not in Git's order, is truncated, or holds an invalid mode or a name such as `..`, `.git` or `a/b`. Zero-padded modes, old permission bits and names that are not UTF-8 are accepted, as Git accepts them.
+- A malformed tree stored by a version before v0.6.4 can still be cloned, and branches that already contain it still take pushes. Browsing, comparing or merging it returns `409 malformed_tree`, and code-owner review returns `codeowners_unreadable`, until a commit replaces the affected directory.
+- Two names in one directory that are not UTF-8 and look the same once decoded cannot be compared or merged through the API; the same `409` is returned.
 - `@name` in CODEOWNERS matches a reviewer's verified subject or personal owner login. A personal login is chosen on first use, so a new login cannot equal another known principal's subject or any Takosumi Accounts subject (`tsub_…`), and an existing login stops counting where the person whose subject it spells can review. A handle nobody has claimed yet belongs to whoever claims it first: name people by subject when that matters.
 
 ## Authentication and Authorization
