@@ -4,6 +4,7 @@ import { formatDocumentTitle } from "./document-title.ts";
 describe("formatDocumentTitle", () => {
   test("formats home and repo root titles", () => {
     expect(formatDocumentTitle("/")).toBe("Repositories — Takos Git");
+    expect(formatDocumentTitle("/access-tokens", "?repo=tako/sample-service")).toBe("Access tokens — Takos Git");
     expect(formatDocumentTitle("/tako/sample-service")).toBe("tako/sample-service — Takos Git");
   });
 

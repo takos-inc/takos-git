@@ -11,6 +11,7 @@ export * from "./auth.ts";
 export * from "./contract.ts";
 export type * from "./types.ts";
 
+export { accessTokensApi } from "./access-tokens.ts";
 export { reposApi } from "./repos.ts";
 export { issuesApi } from "./issues.ts";
 export type { IssueListFilter } from "./issues.ts";

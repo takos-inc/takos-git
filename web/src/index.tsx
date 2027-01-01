@@ -20,6 +20,7 @@ import "./styles.css";
 // Lazy view wrappers (each maps a module export to a route component). Views
 // that share a module resolve to the same Vite chunk.
 const HomeView = lazy(() => import("./views/home/index.tsx").then((m) => ({ default: m.HomeView })));
+const AccessTokensView = lazy(() => import("./views/access-tokens/index.tsx").then((m) => ({ default: m.AccessTokensView })));
 const CodeView = lazy(() => import("./views/code/index.tsx").then((m) => ({ default: m.CodeView })));
 const CommitView = lazy(() => import("./views/code/index.tsx").then((m) => ({ default: m.CommitView })));
 const IssuesView = lazy(() => import("./views/issues/index.tsx").then((m) => ({ default: m.IssuesView })));
@@ -44,6 +45,7 @@ if (root) {
     () => (
       <Router root={AppShell}>
         <Route path="/" component={HomeView} />
+        <Route path="/access-tokens" component={AccessTokensView} />
 
         {/* Repo-scoped routes share the RepoLayout chrome (header + tabs). */}
         <Route path="/:owner/:repo" component={RepoLayout}>

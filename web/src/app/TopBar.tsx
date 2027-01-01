@@ -164,6 +164,7 @@ function SessionWidget(): JSX.Element {
           items={[
             { label: <span class="text-muted">{label()}</span>, disabled: true },
             { label: "Your repositories", href: "/", separated: true },
+            { label: "Access tokens", href: "/access-tokens" },
             { label: "Sign out", danger: true, onSelect: () => void session.signOut(), separated: true },
           ]}
         />

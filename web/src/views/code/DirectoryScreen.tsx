@@ -17,6 +17,7 @@ import {
   Button,
   EmptyState,
   Icons,
+  Link,
   LoadingBlock,
   Markdown,
   RelativeTime,
@@ -28,6 +29,7 @@ import { CloneMenu } from "./CloneMenu.tsx";
 import { PathBreadcrumb } from "./PathBreadcrumb.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import {
+  accessTokensHref,
   blobHref,
   commitHref,
   commitsHref,
@@ -217,7 +219,7 @@ export function DirectoryScreen(props: {
             <Icons.Clock class="h-4 w-4 text-muted" />
             <span class="hidden sm:inline">History</span>
           </A>
-          <CloneMenu cloneUrl={props.cloneUrl} />
+          <CloneMenu cloneUrl={props.cloneUrl} accessTokensHref={accessTokensHref(props.owner, props.repo)} />
         </div>
       </div>
 
@@ -253,7 +255,12 @@ export function DirectoryScreen(props: {
                       <EmptyState
                         icon={<Icons.GitBranch class="h-8 w-8" />}
                         title="This repository is empty"
-                        description="Push a first commit over HTTPS to get started."
+                        description={
+                          <>
+                            To push a first commit,{" "}
+                            <Link href={accessTokensHref(props.owner, props.repo)}>create an access token</Link>.
+                          </>
+                        }
                         action={
                           <div class="flex max-w-full items-center gap-2 rounded-md border border-border bg-canvas-subtle px-2 py-1.5">
                             <code class="min-w-0 flex-1 overflow-x-auto break-all font-mono text-xs text-fg">

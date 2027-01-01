@@ -35,6 +35,11 @@ function encodeRef(ref: string): string {
   return encodeURIComponent(ref);
 }
 
+/** The access token page, with the clone command of this repository. */
+export function accessTokensHref(owner: string, repo: string): string {
+  return `/access-tokens?repo=${encodeURIComponent(`${owner}/${repo}`)}`;
+}
+
 export function treeHref(owner: string, repo: string, ref: string, path = ""): string {
   const p = encodePath(path);
   return `${repoBase(owner, repo)}/tree/${encodeRef(ref)}${p ? `/${p}` : ""}`;

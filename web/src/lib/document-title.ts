@@ -29,7 +29,9 @@ function decodeSegment(segment: string): string {
 export function formatDocumentTitle(pathname: string, search = ""): string {
   const segments = pathname.split("/").filter(Boolean).map(decodeSegment);
   if (segments.length === 0) return `Repositories — ${PRODUCT_TITLE}`;
-  if (segments.length === 1) return PRODUCT_TITLE;
+  if (segments.length === 1) {
+    return segments[0] === "access-tokens" ? `Access tokens — ${PRODUCT_TITLE}` : PRODUCT_TITLE;
+  }
 
   const [owner, repo, section, detail] = segments;
   const repoLabel = `${owner}/${repo}`;

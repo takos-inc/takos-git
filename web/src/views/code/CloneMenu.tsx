@@ -1,7 +1,7 @@
 import { createEffect, createSignal, createUniqueId, onCleanup, Show, type JSX } from "solid-js";
 import { computeHorizontalShift, viewportWidth } from "../../lib/floating-clamp.ts";
 import { createReactiveListener } from "../../lib/lifecycle.ts";
-import { Icons } from "../../ui/index.ts";
+import { Icons, Link } from "../../ui/index.ts";
 import { CopyButton } from "./CopyButton.tsx";
 
 /**
@@ -9,7 +9,7 @@ import { CopyButton } from "./CopyButton.tsx";
  * copy affordance and a ready-to-paste `git clone` command. Read-only — no
  * SSH/CLI download variants (takos-git serves smart-HTTP clone only).
  */
-export function CloneMenu(props: { cloneUrl: string }): JSX.Element {
+export function CloneMenu(props: { cloneUrl: string; accessTokensHref: string }): JSX.Element {
   const [open, setOpen] = createSignal(false);
   const [shiftX, setShiftX] = createSignal(0);
   const menuId = createUniqueId();
@@ -121,7 +121,9 @@ export function CloneMenu(props: { cloneUrl: string }): JSX.Element {
           <div class="flex items-center gap-2 text-sm font-semibold text-fg">
             <Icons.Terminal class="h-4 w-4 text-muted" /> Clone
           </div>
-          <p class="mt-1 text-xs text-muted">Clone over HTTPS with the git CLI.</p>
+          <p class="mt-1 text-xs text-muted">
+            To clone or push, <Link href={props.accessTokensHref}>create an access token</Link>.
+          </p>
 
           <label class="mt-3 block text-xs font-medium text-muted" for={cloneUrlId}>
             HTTPS

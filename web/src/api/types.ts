@@ -34,6 +34,42 @@ export type SessionState =
   | { readonly authenticated: false; readonly configured: boolean };
 
 // ============================================================================
+// Access tokens (src/features/access-tokens/routes.ts)
+// ============================================================================
+
+export type AccessTokenPermission = "read" | "write";
+
+export interface AccessTokenDto {
+  readonly id: string;
+  readonly name: string;
+  readonly permission: AccessTokenPermission;
+  /** The last four characters of the value. */
+  readonly hint: string;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  /** Accurate to the hour. */
+  readonly lastUsedAt: number | null;
+}
+
+export interface AccessTokenList {
+  /** The person's own namespace, or null before they have one. */
+  readonly login: string | null;
+  readonly accessTokens: readonly AccessTokenDto[];
+}
+
+export interface AccessTokenCreateInput {
+  readonly name: string;
+  readonly permission: AccessTokenPermission;
+  readonly expiresInDays: number;
+}
+
+export interface CreatedAccessToken {
+  readonly accessToken: AccessTokenDto;
+  /** The only copy: the server keeps a hash. */
+  readonly value: string;
+}
+
+// ============================================================================
 // Repository detail (extends the core RepositoryDto with R2-derived counts)
 // ============================================================================
 

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 
+import { accessTokensApi } from "./access-tokens.ts";
 import { actionsApi } from "./actions.ts";
 import { webhooksApi } from "./admin.ts";
 import { issuesApi } from "./issues.ts";
@@ -49,6 +50,20 @@ describe("SPA route contract", () => {
       { method: "GET", path: "/api/v1/repos/alice/one", body: null },
     ]);
   });
+  test("access tokens use the person's own routes, and the value stays out of every URL", async () => {
+    const created = { accessToken: { id: "01/A" }, value: "shown-once" };
+    const requests = captureFetch([{ login: "alice", accessTokens: [] }, created, {}]);
+    const input = { name: "laptop", permission: "write", expiresInDays: 90 } as const;
+    await accessTokensApi.list();
+    expect(await accessTokensApi.create(input)).toEqual(created as never);
+    await accessTokensApi.revoke("01/A");
+    expect(requests).toEqual([
+      { method: "GET", path: "/api/v1/access-tokens", body: null },
+      { method: "POST", path: "/api/v1/access-tokens", body: input },
+      { method: "DELETE", path: "/api/v1/access-tokens/01%2FA", body: null },
+    ]);
+  });
+
   test("Issue creation retries keep their key and all original triage input", async () => {
     const requests = captureFetch([{ issue: { number: 1 } }, { issue: { number: 1 } }]);
     const input = { title: "original", body: "body", labels: ["bug"], assignees: ["bob"], milestone: 1 };
