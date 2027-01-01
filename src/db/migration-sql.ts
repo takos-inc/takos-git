@@ -12,6 +12,7 @@ import issueCommentSubmissions from "../../migrations/0005_issue_comment_submiss
 import issueSubmissions from "../../migrations/0006_issue_submissions.sql" with { type: "text" };
 import pullRequestSubmissions from "../../migrations/0007_pull_request_submissions.sql" with { type: "text" };
 import pullReviewSubmissions from "../../migrations/0008_pull_review_submissions.sql" with { type: "text" };
+import codeOwnerLogins from "../../migrations/0009_code_owner_logins.sql" with { type: "text" };
 
 export const migrations: readonly {
   readonly version: string;
@@ -25,6 +26,7 @@ export const migrations: readonly {
   { version: "0006", sql: issueSubmissions },
   { version: "0007", sql: pullRequestSubmissions },
   { version: "0008", sql: pullReviewSubmissions },
+  { version: "0009", sql: codeOwnerLogins },
 ];
 
 /**

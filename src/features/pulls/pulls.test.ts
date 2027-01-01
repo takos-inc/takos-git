@@ -1388,7 +1388,7 @@ describe("pulls: a stored malformed or look-alike tree cannot hide a change", ()
 });
 
 describe("pulls: CODEOWNERS identities cannot be self-assigned", () => {
-  async function owned(entry: string) {
+  async function owned(entry: string, author = "taksrv_alice_w") {
     const fx = await setupRepo({ bobWriter: true });
     const bucket = fx.handle.env.BUCKET as ObjectStoreBinding;
     const objects = repositoryObjectStore(bucket, fx.repo);
@@ -1397,13 +1397,22 @@ describe("pulls: CODEOWNERS identities cannot be self-assigned", () => {
     await setBranch(bucket, fx.repo, "main", base);
     await setBranch(bucket, fx.repo, "feature", head);
     await protect(fx, { require_code_owner: 1 });
-    await api(fx, "POST", "/pulls", { title: "PR", head: "feature", base: "main" }, "taksrv_alice_w");
+    await api(fx, "POST", "/pulls", { title: "PR", head: "feature", base: "main" }, author);
     const approve = (token: string) => api(fx, "POST", "/pulls/1/reviews", { state: "approved", commitSha: head }, token);
     const merge = () => api(fx, "POST", "/pulls/1/merge", { merge_method: "merge" }, "taksrv_alice_w");
     const claim = (owner: string, token: string) =>
       dispatch(fx.reg, jsonRequest("POST", "/api/v1/repos", { owner, name: "mine" }, token), fx.handle.env);
+    // A login that already belonged to its principal before migration 0009.
+    const claimBeforeUpgrade = async (owner: string, token: string) => {
+      const response = await claim(owner, token);
+      await fx.handle.db.run(
+        `INSERT INTO code_owner_logins (login, principal_id) SELECT login, principal_id FROM owners WHERE login = ? COLLATE NOCASE`,
+        [owner],
+      );
+      return response;
+    };
     const grantCarol = () => api(fx, "PUT", "/collaborators/sub-carol", { role: "writer", bindingId: "binding_sub-carol" }, "taksrv_alice_a");
-    return { ...fx, approve, merge, claim, grantCarol };
+    return { ...fx, approve, merge, claim, claimBeforeUpgrade, grantCarol };
   }
 
   for (const login of ["sub-carol", "SUB-Carol"]) {
@@ -1424,7 +1433,7 @@ describe("pulls: CODEOWNERS identities cannot be self-assigned", () => {
 
   test("a login claimed before the named subject was known stops counting once that subject can review", async () => {
     const fx = await owned("@sub-carol");
-    expect((await fx.claim("sub-carol", "taksrv_bob_w")).status).toBe(201);
+    expect((await fx.claimBeforeUpgrade("sub-carol", "taksrv_bob_w")).status).toBe(201);
     await fx.approve("taksrv_bob_w");
     await fx.grantCarol();
     expect((await fx.merge()).body.error.code).toBe("code_owner_review_required");
@@ -1437,9 +1446,28 @@ describe("pulls: CODEOWNERS identities cannot be self-assigned", () => {
     expect((await fx.claim("tsub_0123456789abcdef0123456789abcdef", "taksrv_bob_w")).status).toBe(409);
   });
 
+  test("claiming a name that CODEOWNERS already lists grants no review authority", async () => {
+    const fx = await owned("@security-lead");
+    expect((await fx.claim("Security-Lead", "taksrv_bob_w")).status).toBe(201);
+    await fx.approve("taksrv_bob_w");
+    expect((await fx.merge()).body.error.code).toBe("code_owner_review_required");
+  });
+
+  test("a new login is a code owner in its own namespace and by subject elsewhere", async () => {
+    // alice/web belongs to alice, so its own namespace name identifies her.
+    const own = await owned("@Alice", "taksrv_bob_w");
+    await own.approve("taksrv_alice_w");
+    expect((await own.merge()).status).toBe(200);
+
+    const other = await owned("@sub-bob");
+    expect((await other.claim("bob", "taksrv_bob_w")).status).toBe(201);
+    await other.approve("taksrv_bob_w");
+    expect((await other.merge()).status).toBe(200);
+  });
+
   test("an existing owner named by login keeps approving and keeps the namespace", async () => {
     const fx = await owned("@Bob");
-    expect((await fx.claim("bob", "taksrv_bob_w")).status).toBe(201);
+    expect((await fx.claimBeforeUpgrade("bob", "taksrv_bob_w")).status).toBe(201);
     // An unrelated principal whose subject happens to equal the login, without access here.
     const now = fx.handle.db.now();
     await fx.handle.db.run(
