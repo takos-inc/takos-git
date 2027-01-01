@@ -402,6 +402,7 @@ async function authenticate(
       email: session.email,
       appRole: session.appRole,
       legacyWorkspaceMember: session.legacyWorkspaceMember,
+      accountsVerified: session.accountsVerified,
     });
     return {
       ok: true,

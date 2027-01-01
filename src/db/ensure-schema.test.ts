@@ -3,10 +3,35 @@ import { createFakeD1 } from "./fake.ts";
 import {
   createDbClient,
   type D1Database,
+  type DbClient,
   type D1PreparedStatement,
   type D1Result,
 } from "./client.ts";
 import { ensureSchema, resetSchemaCacheForTests } from "./ensure-schema.ts";
+
+type Row = Record<string, unknown>;
+
+/** Rows of `table` after 0010: principals gain two columns, without evidence. */
+function afterLatest(table: string, rows: readonly Row[]): readonly Row[] {
+  return table === "principals"
+    ? rows.map((row) => ({ ...row, session_verified_at: null, session_app_member: 0 }))
+    : rows;
+}
+
+const LATER_OBJECTS = [
+  "code_owner_logins", "personal_access_tokens", "idx_personal_access_tokens_principal",
+];
+
+/** The schema without objects later migrations created, and without 0010's columns. */
+async function schemaBeforeLater(db: DbClient, alsoLater: readonly string[] = []) {
+  const later = [...LATER_OBJECTS, ...alsoLater].map((name) => `'${name}'`).join(",");
+  const rows = await db.query<{ name: string; sql: string }>(
+    `SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT IN (${later}) ORDER BY name`,
+  );
+  return rows.map((row) => row.name === "principals"
+    ? { ...row, sql: row.sql.replace(", session_verified_at INTEGER, session_app_member INTEGER NOT NULL DEFAULT 0", "") }
+    : row);
+}
 
 describe("ensureSchema", () => {
   test("applies the baseline schema to an empty D1", async () => {
@@ -56,6 +81,8 @@ describe("ensureSchema", () => {
       .toEqual({ version: "0008" });
     expect(await db.queryOne("SELECT version FROM schema_migrations WHERE version = '0009'"))
       .toEqual({ version: "0009" });
+    expect(await db.queryOne("SELECT version FROM schema_migrations WHERE version = '0010'"))
+      .toEqual({ version: "0010" });
   });
 
   test("is idempotent — re-applying does not throw or duplicate", async () => {
@@ -80,6 +107,7 @@ describe("ensureSchema", () => {
       "0007",
       "0008",
       "0009",
+      "0010",
     ]);
   });
 
@@ -148,6 +176,7 @@ describe("ensureSchema", () => {
       "0007",
       "0008",
       "0009",
+      "0010",
     ]);
   });
 
@@ -167,9 +196,9 @@ describe("ensureSchema", () => {
     const tables = ["principals", "owners", "repositories", "issues", "issue_comments", "schema_migrations"];
     const before = await Promise.all(tables.map(t => db.query(`SELECT * FROM ${t}`)));
     await ensureSchema(fake);
-    for (let n = 0; n < tables.length - 1; n++) expect(await db.query(`SELECT * FROM ${tables[n]}`)).toEqual(before[n]);
+    for (let n = 0; n < tables.length - 1; n++) expect(await db.query(`SELECT * FROM ${tables[n]}`)).toEqual(afterLatest(tables[n]!, before[n]!));
     expect((await db.query<{ version: string }>("SELECT version FROM schema_migrations ORDER BY version")).map(r => r.version))
-      .toEqual(["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009"]);
+      .toEqual(["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010"]);
     expect(await db.query("SELECT * FROM issue_comment_submissions")).toEqual([]);
     expect(await db.query("PRAGMA foreign_key_check")).toEqual([]);
     // The old unkeyed writer's SQL continues to work after the additive change.
@@ -196,7 +225,7 @@ describe("ensureSchema", () => {
     const tables = ["principals", "owners", "repositories", "issues", "issue_comments", "issue_comment_submissions"];
     const before = await Promise.all(tables.map(t => db.query(`SELECT * FROM ${t}`)));
     await ensureSchema(fake);
-    for (let n = 0; n < tables.length; n++) expect(await db.query(`SELECT * FROM ${tables[n]}`)).toEqual(before[n]);
+    for (let n = 0; n < tables.length; n++) expect(await db.query(`SELECT * FROM ${tables[n]}`)).toEqual(afterLatest(tables[n]!, before[n]!));
     expect(await db.query("SELECT * FROM issue_submissions")).toEqual([]);
     expect(await db.query("PRAGMA foreign_key_check")).toEqual([]);
   });
@@ -220,10 +249,10 @@ describe("ensureSchema", () => {
       await createIssueSubmission(db, "r", { title: "old Issue", body: "keep", authorId: "p", milestoneId: null, labelIds: [], assigneeIds: [] }, "old-issue-key", { title: "old Issue", body: "keep", labels: [], assignees: [], milestone: null });
       const tables = ["principals", "owners", "repositories", "issues", "pull_requests", "repo_counters", "issue_comments", "issue_comment_submissions", "issue_submissions"];
       const before = await Promise.all(tables.map(t => db.query(`SELECT * FROM ${t}`)));
-      const schema = await db.query("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name");
+      const schema = await db.query<{ name: string; sql: string }>("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name");
       await ensureSchema(fake);
-      for (let n = 0; n < tables.length; n++) expect(await db.query(`SELECT * FROM ${tables[n]}`)).toEqual(before[n]);
-      expect(await db.query("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT IN ('pull_request_submissions','pull_review_submissions','code_owner_logins') ORDER BY name")).toEqual(schema);
+      for (let n = 0; n < tables.length; n++) expect(await db.query(`SELECT * FROM ${tables[n]}`)).toEqual(afterLatest(tables[n]!, before[n]!));
+      expect(await schemaBeforeLater(db, ["pull_request_submissions", "pull_review_submissions"])).toEqual(schema);
       expect(await db.query("SELECT * FROM pull_request_submissions")).toEqual([]);
       expect(await db.query("PRAGMA foreign_key_check")).toEqual([]);
     } finally { fake.db.close(); }
@@ -247,10 +276,10 @@ describe("ensureSchema", () => {
       ]);
       const tables = ["principals", "owners", "repositories", "issues", "pull_requests", "pr_reviews", "pull_request_submissions", "issue_submissions", "issue_comment_submissions"];
       const before = await Promise.all(tables.map(t => db.query(`SELECT * FROM ${t}`)));
-      const schema = await db.query("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name");
+      const schema = await db.query<{ name: string; sql: string }>("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name");
       await ensureSchema(fake);
-      for (let n = 0; n < tables.length; n++) expect(await db.query(`SELECT * FROM ${tables[n]}`)).toEqual(before[n]);
-      expect(await db.query("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT IN ('pull_review_submissions','code_owner_logins') ORDER BY name")).toEqual(schema);
+      for (let n = 0; n < tables.length; n++) expect(await db.query(`SELECT * FROM ${tables[n]}`)).toEqual(afterLatest(tables[n]!, before[n]!));
+      expect(await schemaBeforeLater(db, ["pull_review_submissions"])).toEqual(schema);
       expect(await db.query("SELECT * FROM pull_review_submissions")).toEqual([]);
       expect(await db.query("PRAGMA foreign_key_check")).toEqual([]);
     } finally { fake.db.close(); }
@@ -271,12 +300,75 @@ describe("ensureSchema", () => {
       ]);
       const before = await Promise.all(["principals", "owners"].map(t => db.query(`SELECT * FROM ${t}`)));
       await ensureSchema(fake);
-      expect(await Promise.all(["principals", "owners"].map(t => db.query(`SELECT * FROM ${t}`)))).toEqual(before);
+      expect(await Promise.all(["principals", "owners"].map(t => db.query(`SELECT * FROM ${t}`))))
+        .toEqual([afterLatest("principals", before[0]!), before[1]!] as Row[][]);
       expect(await db.query("SELECT login, principal_id FROM code_owner_logins")).toEqual([{ login: "Held", principal_id: "p" }]);
       // A login claimed after the upgrade, also by a worker that predates 0009, is not bound.
       await db.run("INSERT INTO owners (id,login,type,principal_id,created_at,updated_at) VALUES ('o4','later','user','p',2,2)");
       expect(await db.query("SELECT login FROM code_owner_logins")).toEqual([{ login: "Held" }]);
       expect(await db.query("PRAGMA foreign_key_check")).toEqual([]);
+    } finally { fake.db.close(); }
+  });
+
+  test("0010 adds tokens beside existing data, and v0.6.6 keeps working on the new schema", async () => {
+    resetSchemaCacheForTests();
+    const { migrations } = await import("./migration-sql.ts");
+    const previous = migrations.filter(m => m.version <= "0009").map(m =>
+      `${m.sql}\nINSERT INTO schema_migrations (version,applied_at) VALUES ('${m.version}',1);`).join("\n");
+    const fake = createFakeD1(previous), db = createDbClient(fake);
+    // The statements v0.6.6 runs for every signed-in request, word for word.
+    const adopt = `UPDATE principals
+          SET issuer = ?, binding_id = ?, display_name = COALESCE(?, display_name),
+              email = COALESCE(?, email), updated_at = ?
+        WHERE id = (
+          SELECT id FROM principals
+           WHERE issuer = '' AND subject = ? AND binding_id = '' AND kind = ?
+           LIMIT 1
+        )
+          AND NOT EXISTS (
+            SELECT 1 FROM principals
+             WHERE issuer = ? AND subject = ? AND binding_id = ?
+          )`;
+    const upsert = `INSERT INTO principals
+          (id, issuer, subject, binding_id, kind, display_name, email, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(issuer, subject, binding_id) DO UPDATE SET
+          display_name = COALESCE(excluded.display_name, principals.display_name),
+          email = COALESCE(excluded.email, principals.email),
+          updated_at = excluded.updated_at
+       RETURNING id, issuer, subject, binding_id, kind, display_name, email`;
+    const issuer = "https://accounts.example";
+    const oldWorkerSignIn = async (subject: string, now: number) => {
+      await db.run(adopt, [issuer, "", null, null, now, subject, "user", issuer, subject, ""]);
+      return db.queryOne<{ id: string }>(upsert, [`new-${subject}`, issuer, subject, "", "user", null, null, now, now]);
+    };
+    try {
+      await oldWorkerSignIn("sub-person", 1);
+      await db.run("INSERT INTO owners (id,login,type,principal_id,created_at,updated_at) VALUES ('o','person','user','new-sub-person',1,1)");
+      const before = await Promise.all(["principals", "owners"].map(t => db.query(`SELECT * FROM ${t}`)));
+      await ensureSchema(fake);
+      expect(await db.query("SELECT * FROM principals")).toEqual(afterLatest("principals", before[0]!) as Row[]);
+      expect(await db.query("SELECT * FROM owners")).toEqual(before[1]!);
+      expect(await db.query("SELECT * FROM personal_access_tokens")).toEqual([]);
+
+      const { upsertPrincipal } = await import("../auth/acl.ts");
+      const { createAccessToken, listAccessTokens, verifyAccessToken } = await import("../auth/access-tokens.ts");
+      const person = await upsertPrincipal(db, {
+        issuer, subject: "sub-person", kind: "user", appRole: "member", accountsVerified: true,
+      });
+      expect(person.id).toBe("new-sub-person");
+      const created = await createAccessToken(db, person.id, { name: "laptop", permission: "read", lifetimeDays: 30 });
+      expect(await verifyAccessToken(db, created!.value, issuer)).not.toBeNull();
+
+      // An old Worker that serves this person, or a new one, changes no token.
+      expect((await oldWorkerSignIn("sub-person", 2))?.id).toBe("new-sub-person");
+      expect((await oldWorkerSignIn("sub-other", 2))?.id).toBe("new-sub-other");
+      expect(await verifyAccessToken(db, created!.value, issuer)).not.toBeNull();
+      expect(await listAccessTokens(db, "new-sub-other")).toEqual([]);
+
+      expect(await db.query("PRAGMA foreign_key_check")).toEqual([]);
+      await db.run("DELETE FROM principals WHERE id = 'new-sub-person'");
+      expect(await db.query("SELECT * FROM personal_access_tokens")).toEqual([]);
     } finally { fake.db.close(); }
   });
 

@@ -2,8 +2,9 @@
  * takos-git — standalone git hosting service.
  *
  * Serves git Smart HTTP (`git clone` / `fetch` / `push`) from an R2 object
- * store. Git sends an invocation-only Interface OAuth bearer as the HTTP
- * Basic password (username ignored, matching the GitHub PAT convention).
+ * store. Git sends a credential as the HTTP Basic password; the user name is
+ * ignored. A person uses a personal access token (`tkg_`), and a runtime an
+ * invocation-only Interface OAuth bearer (`taksrv_`).
  *
  *   GET  /healthz
  *   GET  /icons/takos-git.svg                                (launcher tile icon)
@@ -41,13 +42,19 @@ import {
 } from "./interface-oauth-auth.ts";
 import { routes } from "./router.ts";
 import { hasEmbeddedSpa, serveEmbeddedAsset } from "./spa-assets.ts";
-import { createDbClient, type D1Database } from "./db/index.ts";
+import { createDbClient, type D1Database, type DbClient } from "./db/index.ts";
 import { ensureSchema } from "./db/ensure-schema.ts";
 import { browserPublicOrigin } from "./browser-auth.ts";
 import { authorizeRepo, upsertPrincipal } from "./auth/acl.ts";
 import {
+  ACCESS_TOKEN_SIGN_IN_DAYS,
+  isAccessTokenShaped,
+  verifyAccessToken,
+} from "./auth/access-tokens.ts";
+import {
   ACTION_REQUIRED_SCOPE,
   type AuthContext,
+  type AuthzDecision,
   type RepoAction,
 } from "./contract/v1.ts";
 import type { DurableObjectNamespace } from "./features/actions/runner/cf-types.ts";
@@ -57,6 +64,7 @@ import "./routes/ping.ts";
 // Feature registration: each feature exports a `registerXRoutes(registry)`; the
 // worker adds one import + one call. Phase-3b features follow this exact pattern.
 import { registerRepoRoutes } from "./features/repos/index.ts";
+import { registerAccessTokenRoutes } from "./features/access-tokens/routes.ts";
 import { processRepositoryDeletionQueue } from "./features/repos/repositories.ts";
 import { registerIssuesRoutes } from "./features/issues/index.ts";
 import { registerPullRoutes } from "./features/pulls/routes.ts";
@@ -91,6 +99,7 @@ export {
 } from "./features/actions/runner/index.ts";
 
 registerRepoRoutes(routes);
+registerAccessTokenRoutes(routes);
 // Phase-3b collaboration features, registered in dependency order.
 registerIssuesRoutes(routes);
 registerPullRoutes(routes);
@@ -424,13 +433,15 @@ function gitConsoleHtml(origin: string): string {
 </html>`;
 }
 
+/** Makes the Git client ask for a user name and password again. */
+const GIT_CHALLENGE = {
+  "www-authenticate": 'Basic realm="Takos Git", charset="UTF-8"',
+};
+
 function unauthorized(): Response {
   return new Response(JSON.stringify({ error: "git_unauthorized" }), {
     status: 401,
-    headers: {
-      "content-type": "application/json",
-      "www-authenticate": 'Basic realm="Takos Git", charset="UTF-8"',
-    },
+    headers: { "content-type": "application/json", ...GIT_CHALLENGE },
   });
 }
 
@@ -472,72 +483,48 @@ function parseGitPath(
   return null;
 }
 
-/** The proven interface credential fields the smart-HTTP ACL consumes. */
-interface SmartHttpCredential {
-  readonly subject: string;
-  readonly scope: string;
-  readonly interfaceBindingId: string;
-}
+type AuthorizeRef = (update: AppliedRefUpdate) => Promise<{
+  readonly allow: boolean;
+  readonly allowNonFastForward?: boolean;
+}>;
 
-/** A resolved smart-HTTP repo authorization: a deny Response, or the per-ref gate. */
+/** A resolved smart-HTTP repo authorization: the ACL denial, or the per-ref gate. */
 type SmartHttpGate =
-  | Response
   | {
-      readonly authorizeRef: (
-        update: AppliedRefUpdate,
-      ) => Promise<{
-        readonly allow: boolean;
-        readonly allowNonFastForward?: boolean;
-      }>;
-    };
+      readonly allow: false;
+      readonly denial: Extract<AuthzDecision, { allow: false }>;
+    }
+  | { readonly allow: true; readonly authorizeRef: AuthorizeRef };
 
 /**
- * Per-repo authorization for the Git smart-HTTP surface, layered AFTER the exact
- * smart_http scope verify (which already ran in {@link fetchHandler}) and ONLY
- * when the D1 metadata plane is present. Resolves the interface credential's
- * subject into an app-local `service_account` principal, then runs the fail-closed
+ * Per-repo authorization for the Git smart-HTTP surface, for an already verified
+ * credential and ONLY when the D1 metadata plane is present. Runs the fail-closed
  * repo ACL: a private repo the caller cannot read → 404 (non-disclosure), an
  * insufficient role → 403. Returns a per-ref gate the receive-pack path calls to
  * enforce branch protection on each advanced ref BEFORE the R2 CAS.
  */
 async function authorizeSmartHttpRepo(
-  dbBinding: D1Database,
-  credential: SmartHttpCredential,
+  db: DbClient,
+  ctx: AuthContext,
   repoPath: string,
   service: GitService,
-  issuer: string,
 ): Promise<SmartHttpGate> {
-  const db = createDbClient(dbBinding);
   // The R2 storage key is `owner/name`; split on the first slash. A bare
   // single-segment path has no owner row and fails closed as not_found below.
   const slash = repoPath.indexOf("/");
   const owner = slash === -1 ? "" : repoPath.slice(0, slash);
   const name = slash === -1 ? repoPath : repoPath.slice(slash + 1);
-  const action: RepoAction =
-    service === "git-receive-pack" ? "contents.write" : "contents.read";
-  const principal = await upsertPrincipal(db, {
-    issuer,
-    subject: credential.subject,
-    kind: "service_account",
-    bindingId: credential.interfaceBindingId,
-  });
-  // The authoritative scope ceiling for THIS surface already ran in fetchHandler
-  // (the exact source.git.smart_http.{read,write} verify). authorizeRepo's
-  // interface ceiling speaks the hosting-scope vocabulary, so seed the ctx with
-  // the action's required scope to make that (already-satisfied) ceiling a no-op
-  // and let the ACL contribute role + visibility + branch protection.
-  const ctx: AuthContext = {
-    principal,
-    channel: "interface",
-    scopes: new Set([credential.scope, ACTION_REQUIRED_SCOPE[action]]),
-  };
-  const decision = await authorizeRepo(db, ctx, owner, name, action, {
-    ref: "*",
-  });
-  if (!decision.allow) {
-    return json({ error: decision.reason }, decision.status);
-  }
+  const decision = await authorizeRepo(
+    db,
+    ctx,
+    owner,
+    name,
+    smartHttpAction(service),
+    { ref: "*" },
+  );
+  if (!decision.allow) return { allow: false, denial: decision };
   return {
+    allow: true,
     // Per-ref branch protection at receive-pack time: re-run the ACL with the
     // concrete ref so a protected branch rejects a non-permitted direct push.
     authorizeRef: async (update: AppliedRefUpdate) => {
@@ -563,6 +550,158 @@ async function authorizeSmartHttpRepo(
         : { allow: false };
     },
   };
+}
+
+function smartHttpAction(service: GitService): RepoAction {
+  return service === "git-receive-pack" ? "contents.write" : "contents.read";
+}
+
+/**
+ * The Git client prints a plain-text body to the person running it, so these
+ * answers say what to do next. They never repeat the credential.
+ */
+function gitMessage(
+  message: string,
+  status: number,
+  headers?: Record<string, string>,
+): Response {
+  return new Response(`${message}\n`, {
+    status,
+    headers: {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "no-store",
+      ...headers,
+    },
+  });
+}
+
+/**
+ * Authorize a personal access token for one Git request. The same answer covers
+ * every token that does not work, so it never tells which values exist.
+ */
+async function authorizeAccessToken(
+  request: Request,
+  env: Env,
+  scope: BackgroundScope,
+  value: string,
+  repoPath: string,
+  service: GitService,
+): Promise<Response | AuthorizeRef> {
+  // As for Interface OAuth, only the configured HTTPS origin accepts a token.
+  const audience = interfaceAudience(env.APP_URL, "/git", request.url);
+  const origin = audience ? new URL(audience).origin : null;
+  const page = origin ? `${origin}/access-tokens` : "/access-tokens";
+  const db = env.DB ? createDbClient(env.DB) : null;
+  const verified =
+    db && origin === new URL(request.url).origin
+      ? await verifyAccessToken(db, value, env.OIDC_ISSUER_URL)
+      : null;
+  if (!db || !verified) {
+    return gitMessage(
+      `This access token does not work. It is wrong, expired or revoked, or you have not signed in to Takos Git for ${ACCESS_TOKEN_SIGN_IN_DAYS} days. Check it at ${page}`,
+      401,
+      GIT_CHALLENGE,
+    );
+  }
+  if (verified.recordUse) scope.run("access-token-last-use", verified.recordUse);
+
+  const gate = await authorizeSmartHttpRepo(db, verified.auth, repoPath, service);
+  if (!gate.allow) {
+    const { status, reason } = gate.denial;
+    return gitMessage(
+      reason === "scope_insufficient"
+        ? `This access token can only read. To push, create one with read and write at ${page}`
+        : status === 404
+          ? "This repository does not exist, or you do not have access to it."
+          : "You do not have permission to push to this repository.",
+      status,
+    );
+  }
+  // A push can take minutes to arrive. Before each ref moves, the token must
+  // still be live, so that revoking it also stops a push under way.
+  return async (update) =>
+    (await verifyAccessToken(db, value, env.OIDC_ISSUER_URL))
+      ? gate.authorizeRef(update)
+      : { allow: false };
+}
+
+/**
+ * Authorize an Interface OAuth credential for one Git request, through an exact
+ * InterfaceBinding permission. Returns no per-ref gate without the D1 plane.
+ */
+async function authorizeInterfaceCredential(
+  request: Request,
+  env: Env,
+  token: string,
+  repoPath: string,
+  service: GitService,
+  interfaceUserInfoFetch?: InterfaceUserInfoFetch,
+): Promise<Response | AuthorizeRef | undefined> {
+  const expectedPermission =
+    service === "git-receive-pack"
+      ? "source.git.smart_http.write"
+      : "source.git.smart_http.read";
+  const audience = interfaceAudience(env.APP_URL, "/git", request.url);
+  if (
+    !hasValidInterfaceOAuthConfiguration({
+      issuerUrl: env.OIDC_ISSUER_URL,
+      audience,
+      workspaceId: env.APP_WORKSPACE_ID,
+      capsuleId: env.APP_CAPSULE_ID,
+    })
+  ) {
+    return json({ error: "interface_oauth_unconfigured" }, 503);
+  }
+  const credential = await verifyInterfaceOAuthCredential(
+    request,
+    token,
+    expectedPermission,
+    {
+      issuerUrl: env.OIDC_ISSUER_URL,
+      expectedAudience: audience,
+      expectedWorkspaceId: env.APP_WORKSPACE_ID,
+      expectedCapsuleId: env.APP_CAPSULE_ID,
+      ...(interfaceUserInfoFetch ? { fetchImpl: interfaceUserInfoFetch } : {}),
+    },
+  );
+  if (!credential.ok) return unauthorized();
+
+  // Per-repo ACL, layered AFTER the exact-scope gate and ONLY when the D1
+  // metadata plane is present (D1-optional graceful degradation). Without DB
+  // this is skipped entirely, leaving exactly the scope-only behavior the
+  // DB-less E2E relies on.
+  if (env.DB) {
+    const db = createDbClient(env.DB);
+    const principal = await upsertPrincipal(db, {
+      issuer: env.OIDC_ISSUER_URL ?? "",
+      subject: credential.subject,
+      kind: "service_account",
+      bindingId: credential.interfaceBindingId,
+    });
+    // The authoritative scope ceiling for THIS surface is the exact verify
+    // above. authorizeRepo's ceiling speaks the hosting-scope vocabulary, so
+    // seed the ctx with the action's required scope to make that
+    // (already-satisfied) ceiling a no-op and let the ACL contribute role +
+    // visibility + branch protection.
+    const gate = await authorizeSmartHttpRepo(
+      db,
+      {
+        principal,
+        channel: "interface",
+        scopes: new Set([
+          credential.scope,
+          ACTION_REQUIRED_SCOPE[smartHttpAction(service)],
+        ]),
+      },
+      repoPath,
+      service,
+    );
+    if (!gate.allow) {
+      return json({ error: gate.denial.reason }, gate.denial.status);
+    }
+    return gate.authorizeRef;
+  }
+  return undefined;
 }
 
 export type InterfaceUserInfoFetch = (
@@ -667,61 +806,21 @@ async function dispatchRequest(
     service = "git-receive-pack";
   }
 
-  // --- authenticate through an exact InterfaceBinding permission ---
   const token = tokenFromRequest(request);
   if (!token) return unauthorized();
-  const expectedPermission =
-    service === "git-receive-pack"
-      ? "source.git.smart_http.write"
-      : "source.git.smart_http.read";
-  const audience = interfaceAudience(env.APP_URL, "/git", request.url);
-  if (
-    !hasValidInterfaceOAuthConfiguration({
-      issuerUrl: env.OIDC_ISSUER_URL,
-      audience,
-      workspaceId: env.APP_WORKSPACE_ID,
-      capsuleId: env.APP_CAPSULE_ID,
-    })
-  ) {
-    return json({ error: "interface_oauth_unconfigured" }, 503);
-  }
-  const credential = await verifyInterfaceOAuthCredential(
-    request,
-    token,
-    expectedPermission,
-    {
-      issuerUrl: env.OIDC_ISSUER_URL,
-      expectedAudience: audience,
-      expectedWorkspaceId: env.APP_WORKSPACE_ID,
-      expectedCapsuleId: env.APP_CAPSULE_ID,
-      ...(interfaceUserInfoFetch ? { fetchImpl: interfaceUserInfoFetch } : {}),
-    },
-  );
-  if (!credential.ok) return unauthorized();
-
-  // Per-repo ACL, layered AFTER the exact-scope gate and ONLY when the D1
-  // metadata plane is present (D1-optional graceful degradation). Without DB this
-  // is skipped entirely, leaving exactly the scope-only behavior the DB-less E2E
-  // relies on. The per-ref gate enforces branch protection inside receive-pack.
-  let authorizeRef:
-    | ((
-        update: AppliedRefUpdate,
-      ) => Promise<{
-        readonly allow: boolean;
-        readonly allowNonFastForward?: boolean;
-      }>)
-    | undefined;
-  if (env.DB) {
-    const gate = await authorizeSmartHttpRepo(
-      env.DB,
-      credential,
-      route.repo,
-      service,
-      env.OIDC_ISSUER_URL ?? "",
-    );
-    if (gate instanceof Response) return gate;
-    authorizeRef = gate.authorizeRef;
-  }
+  const access = isAccessTokenShaped(token)
+    ? await authorizeAccessToken(request, env, scope, token, route.repo, service)
+    : await authorizeInterfaceCredential(
+        request,
+        env,
+        token,
+        route.repo,
+        service,
+        interfaceUserInfoFetch,
+      );
+  if (access instanceof Response) return access;
+  // The per-ref gate enforces branch protection inside receive-pack.
+  const authorizeRef = access;
   if (!(await repoExists(env.BUCKET, route.repo))) {
     return json({ error: "repository_not_found" }, 404);
   }

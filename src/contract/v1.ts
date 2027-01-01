@@ -63,7 +63,12 @@ export type Scope = (typeof SCOPES)[keyof typeof SCOPES];
 /** Persisted principal kind (mirrors `principals.kind`) plus the anon sentinel. */
 export type PrincipalKind = "user" | "service_account" | "anonymous";
 
-export type AuthChannel = "browser" | "interface" | "capsule" | "anonymous";
+export type AuthChannel =
+  | "browser"
+  | "interface"
+  | "token"
+  | "capsule"
+  | "anonymous";
 
 /**
  * A resolved actor. Identity is pinned to `(issuer, subject[, bindingId])`, never
@@ -84,6 +89,8 @@ export interface Principal {
   /** Current request evidence only; never persisted in the principal profile. */
   readonly appRole?: "owner" | "member" | null;
   readonly legacyWorkspaceMember?: boolean;
+  /** Accounts confirmed this person during the current request. */
+  readonly accountsVerified?: boolean;
 }
 
 /** Human membership floor; exact verified machine capabilities keep their ACL semantics. */
@@ -199,7 +206,7 @@ export const ACTION_REQUIRED_ROLE: Record<RepoAction, Role> = {
   "repo.admin": "maintainer",
 };
 
-/** Interface-channel scope ceiling each action requires. */
+/** Scope ceiling each action requires of an Interface credential or access token. */
 export const ACTION_REQUIRED_SCOPE: Record<RepoAction, string> = {
   "contents.read": SCOPES.hostingRead,
   "contents.write": SCOPES.smartHttpWrite,

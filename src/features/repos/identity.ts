@@ -127,6 +127,7 @@ export async function resolveIdentity(
       email: session.email,
       appRole: session.appRole,
       legacyWorkspaceMember: session.legacyWorkspaceMember,
+      accountsVerified: session.accountsVerified,
     });
     return { principal, channel: "browser", scopes: BROWSER_SCOPES };
   }

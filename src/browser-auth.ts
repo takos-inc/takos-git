@@ -34,6 +34,8 @@ export interface BrowserSession {
   readonly capsuleId: string | null;
   readonly appRole: AppRole | null;
   readonly legacyWorkspaceMember: boolean;
+  /** Accounts confirmed this person while this request was read. */
+  readonly accountsVerified: boolean;
   readonly expiresAt: number;
 }
 
@@ -717,6 +719,7 @@ export async function readBrowserSessionResult(
         capsuleId: null,
         appRole: null,
         legacyWorkspaceMember: true,
+        accountsVerified: false,
       },
     };
   }
@@ -741,6 +744,7 @@ export async function readBrowserSessionResult(
           expectedWorkspaceId && user.workspaceIds.includes(expectedWorkspaceId)
             ? [expectedWorkspaceId]
             : [],
+        accountsVerified: true,
         expiresAt: session.expiresAt,
       },
     };

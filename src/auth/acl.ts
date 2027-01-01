@@ -372,10 +372,10 @@ export async function authorizeRepo(
       : deny(403, "forbidden");
   }
 
-  // (d) scope ceiling — only the automation (interface) credential is capped;
-  // browser and instance-admin carry the full ceiling.
+  // (d) scope ceiling — an automation (interface) credential and a personal
+  // access token are capped; browser and instance-admin carry the full ceiling.
   if (
-    ctx.channel === "interface" &&
+    (ctx.channel === "interface" || ctx.channel === "token") &&
     !ctx.scopes.has(ACTION_REQUIRED_SCOPE[action])
   ) {
     return deny(403, "scope_insufficient");
@@ -444,9 +444,11 @@ export interface PrincipalClaims {
   readonly bindingId?: string | null;
   readonly appRole?: "owner" | "member" | null;
   readonly legacyWorkspaceMember?: boolean;
+  /** Set only for a browser session that Accounts confirmed for this request. */
+  readonly accountsVerified?: boolean;
 }
 
-function canonicalIssuer(value: string): string {
+export function canonicalIssuer(value: string): string {
   const issuer = new URL(value);
   if (
     issuer.protocol !== "https:" ||
@@ -465,6 +467,8 @@ function canonicalIssuer(value: string): string {
  * JIT-upsert a principal keyed on canonical `(issuer, subject, binding_id)`.
  * Human principals use an empty binding id; Interface automation requires its
  * exact binding. Profile caches refresh but are never trusted for authorization.
+ * A session that Accounts confirmed also records when, and whether the person
+ * belonged to the app: `access-tokens.ts` accepts tokens on recent evidence only.
  */
 export async function upsertPrincipal(
   db: DbClient,
@@ -481,6 +485,11 @@ export async function upsertPrincipal(
     );
   }
   const now = db.now();
+  const evidence = {
+    appRole: claims.appRole ?? null,
+    legacyWorkspaceMember: claims.legacyWorkspaceMember === true,
+    accountsVerified: claims.kind === "user" && claims.accountsVerified === true,
+  };
 
   // 0001 principals did not persist issuer/binding. Adopt at most one matching
   // legacy row on its first authenticated use so grants survive the additive
@@ -519,12 +528,16 @@ export async function upsertPrincipal(
 
   const row = await db.queryOne<PrincipalRow>(
     `INSERT INTO principals
-          (id, issuer, subject, binding_id, kind, display_name, email, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          (id, issuer, subject, binding_id, kind, display_name, email, created_at, updated_at,
+           session_verified_at, session_app_member)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(issuer, subject, binding_id) DO UPDATE SET
           display_name = COALESCE(excluded.display_name, principals.display_name),
           email = COALESCE(excluded.email, principals.email),
-          updated_at = excluded.updated_at
+          updated_at = excluded.updated_at,
+          session_app_member = CASE WHEN excluded.session_verified_at IS NULL
+            THEN principals.session_app_member ELSE excluded.session_app_member END,
+          session_verified_at = COALESCE(excluded.session_verified_at, principals.session_verified_at)
        RETURNING id, issuer, subject, binding_id, kind, display_name, email`,
     [
       db.id(),
@@ -536,6 +549,11 @@ export async function upsertPrincipal(
       claims.email ?? null,
       now,
       now,
+      evidence.accountsVerified ? now : null,
+      evidence.accountsVerified &&
+      hasAppMembership({ id: "", kind: "user", issuer, subject, ...evidence })
+        ? 1
+        : 0,
     ],
   );
   if (!row) {
@@ -550,8 +568,7 @@ export async function upsertPrincipal(
     bindingId: row.binding_id || null,
     displayName: row.display_name,
     email: row.email,
-    appRole: claims.appRole ?? null,
-    legacyWorkspaceMember: claims.legacyWorkspaceMember === true,
+    ...evidence,
   };
 }
 
