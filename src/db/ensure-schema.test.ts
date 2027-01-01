@@ -54,6 +54,8 @@ describe("ensureSchema", () => {
       .toEqual({ version: "0007" });
     expect(await db.queryOne("SELECT version FROM schema_migrations WHERE version = '0008'"))
       .toEqual({ version: "0008" });
+    expect(await db.queryOne("SELECT version FROM schema_migrations WHERE version = '0009'"))
+      .toEqual({ version: "0009" });
   });
 
   test("is idempotent — re-applying does not throw or duplicate", async () => {
@@ -77,6 +79,7 @@ describe("ensureSchema", () => {
       "0006",
       "0007",
       "0008",
+      "0009",
     ]);
   });
 
@@ -144,6 +147,7 @@ describe("ensureSchema", () => {
       "0006",
       "0007",
       "0008",
+      "0009",
     ]);
   });
 
@@ -165,7 +169,7 @@ describe("ensureSchema", () => {
     await ensureSchema(fake);
     for (let n = 0; n < tables.length - 1; n++) expect(await db.query(`SELECT * FROM ${tables[n]}`)).toEqual(before[n]);
     expect((await db.query<{ version: string }>("SELECT version FROM schema_migrations ORDER BY version")).map(r => r.version))
-      .toEqual(["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008"]);
+      .toEqual(["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009"]);
     expect(await db.query("SELECT * FROM issue_comment_submissions")).toEqual([]);
     expect(await db.query("PRAGMA foreign_key_check")).toEqual([]);
     // The old unkeyed writer's SQL continues to work after the additive change.
@@ -219,7 +223,7 @@ describe("ensureSchema", () => {
       const schema = await db.query("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name");
       await ensureSchema(fake);
       for (let n = 0; n < tables.length; n++) expect(await db.query(`SELECT * FROM ${tables[n]}`)).toEqual(before[n]);
-      expect(await db.query("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT IN ('pull_request_submissions','pull_review_submissions') ORDER BY name")).toEqual(schema);
+      expect(await db.query("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT IN ('pull_request_submissions','pull_review_submissions','code_owner_logins') ORDER BY name")).toEqual(schema);
       expect(await db.query("SELECT * FROM pull_request_submissions")).toEqual([]);
       expect(await db.query("PRAGMA foreign_key_check")).toEqual([]);
     } finally { fake.db.close(); }
@@ -246,8 +250,32 @@ describe("ensureSchema", () => {
       const schema = await db.query("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name");
       await ensureSchema(fake);
       for (let n = 0; n < tables.length; n++) expect(await db.query(`SELECT * FROM ${tables[n]}`)).toEqual(before[n]);
-      expect(await db.query("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name!='pull_review_submissions' ORDER BY name")).toEqual(schema);
+      expect(await db.query("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT IN ('pull_review_submissions','code_owner_logins') ORDER BY name")).toEqual(schema);
       expect(await db.query("SELECT * FROM pull_review_submissions")).toEqual([]);
+      expect(await db.query("PRAGMA foreign_key_check")).toEqual([]);
+    } finally { fake.db.close(); }
+  });
+
+  test("0009 binds held personal logins to their principal and changes no existing row", async () => {
+    resetSchemaCacheForTests();
+    const { migrations } = await import("./migration-sql.ts");
+    const previous = migrations.filter(m => m.version <= "0008").map(m =>
+      `${m.sql}\nINSERT INTO schema_migrations (version,applied_at) VALUES ('${m.version}',1);`).join("\n");
+    const fake = createFakeD1(previous), db = createDbClient(fake);
+    try {
+      await db.batch([
+        { sql: "INSERT INTO principals (id,subject,kind,created_at,updated_at) VALUES ('p','sub-p','user',1,1)" },
+        { sql: "INSERT INTO owners (id,login,type,principal_id,created_at,updated_at) VALUES ('o1','Held','user','p',1,1)" },
+        { sql: "INSERT INTO owners (id,login,type,principal_id,created_at,updated_at) VALUES ('o2','unowned','user',NULL,1,1)" },
+        { sql: "INSERT INTO owners (id,login,type,principal_id,created_at,updated_at) VALUES ('o3','acme','org',NULL,1,1)" },
+      ]);
+      const before = await Promise.all(["principals", "owners"].map(t => db.query(`SELECT * FROM ${t}`)));
+      await ensureSchema(fake);
+      expect(await Promise.all(["principals", "owners"].map(t => db.query(`SELECT * FROM ${t}`)))).toEqual(before);
+      expect(await db.query("SELECT login, principal_id FROM code_owner_logins")).toEqual([{ login: "Held", principal_id: "p" }]);
+      // A login claimed after the upgrade, also by a worker that predates 0009, is not bound.
+      await db.run("INSERT INTO owners (id,login,type,principal_id,created_at,updated_at) VALUES ('o4','later','user','p',2,2)");
+      expect(await db.query("SELECT login FROM code_owner_logins")).toEqual([{ login: "Held" }]);
       expect(await db.query("PRAGMA foreign_key_check")).toEqual([]);
     } finally { fake.db.close(); }
   });

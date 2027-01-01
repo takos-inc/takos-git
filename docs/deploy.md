@@ -165,6 +165,13 @@ the original input/key. Newer edits and explicit correction of unavailable
 saved choices remain separate. Issue DTOs expose their stable id, reconstructed
 from the existing receipt id on replay; no new SQL migration is required.
 
+Migration `0009` additively introduces `code_owner_logins` and copies each
+personal login held at that moment with its principal; no existing row changes.
+Those logins keep matching CODEOWNERS. Logins claimed later match only in their
+own namespace. Before or after upgrading, check that logins listed in CODEOWNERS
+belong to the intended people, because the copy trusts the current holder. Code
+older than `0009` ignores the table and applies the previous matching rule.
+
 Migration `0007` additively introduces `pull_request_submissions`; applied
 `0001`–`0006` are immutable. Shared allocation, Issue, PR and receipt use one
 transaction. No table rebuild, data wipe or foreign-key disablement is needed.

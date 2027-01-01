@@ -465,6 +465,12 @@ function ownersForPath(
   return owners;
 }
 
+/**
+ * Names the approving reviewers may stand for. Authority follows the verified
+ * subject. A personal login counts only in the holder's own namespace, or when
+ * the same principal already held it before migration 0009: claiming a name that
+ * CODEOWNERS happens to list must not make the claimant a code owner.
+ */
 async function approvedOwnerAliases(
   db: DbClient,
   repoId: string,
@@ -487,11 +493,16 @@ async function approvedOwnerAliases(
               (SELECT o.login
                  FROM owners o
                 WHERE o.principal_id = p.id AND o.type = 'user'
+                  AND (o.id = (SELECT owner_id FROM repositories WHERE id = ?)
+                    OR EXISTS (
+                      SELECT 1 FROM code_owner_logins held
+                       WHERE held.login = o.login AND held.principal_id = p.id
+                    ))
                 ORDER BY o.created_at ASC, o.id ASC
                 LIMIT 1) AS login
          FROM principals p
         WHERE p.id IN (${placeholders})`,
-      chunk,
+      [repoId, ...chunk],
     );
     const teams = await db.query<{ principal_id: string; alias: string }>(
       `SELECT DISTINCT tm.principal_id, o.login || '/' || t.slug AS alias
