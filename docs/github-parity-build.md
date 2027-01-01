@@ -831,6 +831,7 @@ export async function verifyInterfaceOAuthCredential(
 ```
 
 Resolve/JIT-create `principals(kind="service_account", issuer, subject, binding_id=interfaceBindingId)`. The `(issuer, subject, binding_id)` tuple is the automation identity: two InterfaceBindings for the same ServiceAccount are distinct principals, so a per-repo grant can target exactly one binding — this is what lets us satisfy `docs/collaborative-hosting.md:68-70` ("app-local ACL narrows the authorized Principal per repository") **without minting a Takosumi Interface per repo**.
+- **Human (Git CLI)**: a personal access token (`tkg_…`, `src/auth/access-tokens.ts`) resolves to the existing human principal that created it. It is accepted on `/git/*` only and is no second IdP: a principal exists only because Accounts signed the person in, and the token works only while that evidence is recent. Behaviour and bounds: [`collaborative-hosting.md`](collaborative-hosting.md#access-tokens).
 - **Anonymous**: no credential ⇒ a sentinel `Principal { kind:"anonymous", id:"anon" }`, eligible only for read on `public` repos (§3).
 - **Capsule standalone secret** (MCP `PUBLISHED_MCP_AUTH_TOKEN`, `src/mcp.ts` `authorize`): deployment-local root trust; resolves to a synthetic `instance-admin` principal. Kept only for direct/self-host, never called an InterfaceBinding credential.
 
@@ -839,7 +840,7 @@ Resolve/JIT-create `principals(kind="service_account", issuer, subject, binding_
 ```ts
 interface AuthContext {
   principal: Principal;
-  channel: "browser" | "interface" | "capsule" | "anonymous";
+  channel: "browser" | "interface" | "token" | "capsule" | "anonymous";
   scopes: ReadonlySet<string>;   // capability ceiling from the credential (§5)
 }
 ```
@@ -976,6 +977,7 @@ Web and automation call the **same routes and the same handlers**. They diverge 
 
 - **Browser** — HttpOnly OIDC session (`readBrowserSession`, `src/browser-auth.ts`). Carries the full scope ceiling; capability is bounded only by the caller's per-repo role. All mutating (non-GET, non-HEAD) browser requests additionally require an anti-CSRF check (`Origin`/`Sec-Fetch-Site` same-origin **and** a `X-Takos-Git-CSRF` header echoing a session-bound token); bearer callers are exempt because they carry no ambient cookie.
 - **Automation** — opaque `taksrv_` Interface OAuth bearer, verified via Accounts `/oauth/userinfo` (`verifyInterfaceOAuthBearer`, `src/interface-oauth-auth.ts`). The bearer's granted scopes form a **capability ceiling**.
+- Personal access tokens (`tkg_…`) are refused here. `/api/v1/access-tokens` accepts only a browser session.
 
 Effective permission = `min(scope ceiling, per-repo role)`. Two independent axes:
 
@@ -1419,7 +1421,7 @@ These are pure UI primitives; none reach into the Takos global store, navigation
 The SPA authenticates **only** through the browser OIDC cookie session — it never sees Interface OAuth `taksrv_` bearers (those stay unmixed on the Git‑CLI / automation path per `docs/collaborative-hosting.md:57-66`). Concretely:
 
 - An `AuthProvider` context (`web/src/store/session.tsx`) calls `GET /api/auth/session` on mount with `credentials: "same-origin"` and exposes sign-in state, user identity and explicit `canManageApp` — the exact shape the current console reads at `worker.ts:190-198`.
-- All API calls use `credentials: "same-origin"` (cookie only); **the SPA carries no token‑paste field** — the console's `taksrv_…` password input (`worker.ts:147-155`, `token` header at `worker.ts:170-173`) is deleted. Interface credentials are a CLI concern, surfaced only as a copyable `git clone` hint, not a browser auth input.
+- All API calls use `credentials: "same-origin"` (cookie only); **the SPA carries no token‑paste field** — the console's `taksrv_…` password input (`worker.ts:147-155`, `token` header at `worker.ts:170-173`) is deleted. Interface credentials are a CLI concern, not a browser auth input. A person's own Git credential is an access token: `/access-tokens` shows a new value once and keeps it in memory only.
 - Unauthenticated → render a public shell with a **Sign in** link to `/api/auth/login?return_to=<current path>` (`worker.ts:121`). `configured === false` (OIDC unset) → "sign‑in unavailable" state, matching `worker.ts:196`.
 - Sign out → `POST /api/auth/logout` then reload (`worker.ts:203-206`).
 - **Authorization is per repository**: sign-in alone never grants internal access or repository/fork/org creation; those require app owner/member or compatible legacy Workspace membership. Other writes still require repository ACLs. `appRole`/`canManageApp` report current app management claims; namespace ownership, org membership, collaborators, teams and visibility decide Git operations. UI access checks must follow the relevant repository permission.

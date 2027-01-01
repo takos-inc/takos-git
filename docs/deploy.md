@@ -172,6 +172,15 @@ own namespace. Before or after upgrading, check that logins listed in CODEOWNERS
 belong to the intended people, because the copy trusts the current holder. Code
 older than `0009` ignores the table and applies the previous matching rule.
 
+Migration `0010` additively introduces `personal_access_tokens` and two
+`principals` columns that record when Accounts last confirmed a browser session
+and whether it showed app membership. Existing rows keep their values and start
+without evidence; the next browser request of each person fills it in. Code
+older than `0010` ignores the table and the columns and keeps working on the
+same database. It answers an access token with `401`, so Git may ask for the
+token again while both versions serve requests. Deleting a principal deletes its
+tokens.
+
 Migration `0007` additively introduces `pull_request_submissions`; applied
 `0001`–`0006` are immutable. Shared allocation, Issue, PR and receipt use one
 transaction. No table rebuild, data wipe or foreign-key disablement is needed.
@@ -232,9 +241,13 @@ next apply replaces the script's binding set and would drop an out-of-band secre
   read internal repositories or create repos/forks/orgs. Current Accounts Workspace
   members retain their existing compatibility eligibility.
 - Create a repo (SPA **New**, or `POST /api/v1/repos`, or MCP `git_repo_create`), then
-  `git clone`/`push` with a short-lived Interface credential (username ignored, credential
-  as the HTTP-Basic password).
-- Private repo → 404 to a non-collaborator; public repo → anonymous read.
+  `git clone`/`push` from a computer with an access token from **Access tokens** in the
+  account menu (the token is the HTTP-Basic password). Revoke it → the next `git fetch`
+  is refused.
+- Automation: `git clone`/`push` with a short-lived Interface credential (username ignored,
+  credential as the HTTP-Basic password).
+- Private repo → 404 to a non-collaborator; public repo → anonymous read in the web UI and
+  API. Git over HTTPS always needs a credential.
 - Let the current 300-second access token expire, then read the browser session or
   call a hosting route: UserInfo 401 clears the app cookie and the SPA returns to
   OAuth login with the current path. The 12-hour cookie limit does not extend the

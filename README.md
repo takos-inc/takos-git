@@ -9,10 +9,10 @@ Repository: <https://github.com/takos-inc/takos-git>
 - **Git data plane (`BUCKET`)**: Content-addressed loose Git objects and atomic per-repository refs documents updated with ETag compare-and-swap (CAS). Fast-forward enforcement, pack/checksum/delta validation, and object closure checks run in the Worker.
 - **Metadata plane (`DB`, optional)**: SQLite/D1 stores repository metadata, ACLs, branch protection, issues, pull requests, reviews, releases, forks, webhooks, and checks. Forward-only migrations self-apply idempotently on first use.
 - **Web UI**: Solid + Vite + Tailwind SPA embedded directly into `dist/worker.js` at build time under a strict CSP (`script-src 'self'`).
-- **MCP (`/mcp`)**: Dependency-free Streamable HTTP MCP server exposing `git_repo_list`, `git_repo_create`, `git_repo_info`, and `git_repo_delete`. Clone, commit, fetch, and push use the standard Git CLI with short-lived Interface OAuth credentials (`taksrv_`).
+- **MCP (`/mcp`)**: Dependency-free Streamable HTTP MCP server exposing `git_repo_list`, `git_repo_create`, `git_repo_info`, and `git_repo_delete`. Clone, commit, fetch, and push use the standard Git CLI.
 - **Auth boundaries**:
   - Browser sign-in uses OIDC authorization code + PKCE (Takosumi Accounts or compatible issuer) with per-request UserInfo revalidation.
-  - Git Smart HTTP requires `source.git.smart_http.read` (clone/fetch) or `source.git.smart_http.write` (push) Interface OAuth credentials.
+  - Git Smart HTTP accepts a person's access token (`tkg_`), created under **Access tokens** in the web UI, or for automation a short-lived Interface OAuth credential (`taksrv_`) with `source.git.smart_http.read` (clone/fetch) or `source.git.smart_http.write` (push). Access tokens work nowhere else.
   - `/api/v1` accepts a browser session or `source.git.hosting.*` Interface OAuth credentials; per-repository ACLs enforce access when `DB` is bound.
   - `/mcp` accepts `mcp.invoke` Interface OAuth or an explicit standalone `PUBLISHED_MCP_AUTH_TOKEN`.
 
@@ -119,8 +119,9 @@ For Takosumi catalog and multi-target compatibility, the repository also maintai
 | `GET` | `/api/auth/session` | Cookie | Browser session status |
 | `POST` | `/api/auth/logout` | Cookie | Browser sign-out |
 | `GET` / `POST` / `PATCH` / `DELETE` | `/api/v1/...` | Browser session or `source.git.hosting.*` | Repos, code browser, issues, PRs, reviews, releases, webhooks, checks |
-| `GET` / `POST` | `/git/<owner>/<repo>.git/info/refs`, `/git-upload-pack` | `source.git.smart_http.read` | Clone / fetch |
-| `GET` / `POST` | `/git/<owner>/<repo>.git/info/refs`, `/git-receive-pack` | `source.git.smart_http.write` | Validated push |
+| `GET` / `POST` / `DELETE` | `/api/v1/access-tokens` | Browser session only | The signed-in person's access tokens for Git |
+| `GET` / `POST` | `/git/<owner>/<repo>.git/info/refs`, `/git-upload-pack` | Access token or `source.git.smart_http.read` | Clone / fetch |
+| `GET` / `POST` | `/git/<owner>/<repo>.git/info/refs`, `/git-receive-pack` | Access token with read and write, or `source.git.smart_http.write` | Validated push |
 | `POST` | `/mcp` | `mcp.invoke` or `PUBLISHED_MCP_AUTH_TOKEN` | Repository lifecycle MCP |
 
 ## Deletion and Cleanup

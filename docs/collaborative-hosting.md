@@ -83,10 +83,22 @@ Per-repository refs documents with conditional ETag CAS writes remain the atomic
 Authentication channels are kept strictly separate:
 
 - **Browser**: OIDC authorization code + PKCE via Takosumi Accounts (or compatible issuer). Any authenticated user can sign in; `APP_CAPSULE_ID` matches `takosumi.capsule_id` claims (`app_role: owner | member`) and `APP_WORKSPACE_ID` preserves legacy Workspace membership compatibility. Every session read revalidates against UserInfo (cookie max age 12 hours; upstream access tokens expire independently; UserInfo `401` clears the cookie and redirects to login; upstream `5xx` returns `503` without logging the user out). Internal repository visibility and repo/fork/org creation require app/Workspace membership; public read remains anonymous; private repositories and mutations enforce explicit per-repo ACLs.
-- **Git CLI**: Short-lived Interface OAuth credentials carrying `source.git.smart_http.read` or `source.git.smart_http.write`.
+- **Git CLI, a person**: A personal access token (`tkg_…`) as the HTTP Basic password. See [Access tokens](#access-tokens).
+- **Git CLI, automation**: Short-lived Interface OAuth credentials (`taksrv_…`) carrying `source.git.smart_http.read` or `source.git.smart_http.write`.
 - **Hosting API automation**: Interface OAuth credentials carrying `source.git.hosting.*` scopes, further narrowed by per-repo ACLs (`owner`, `maintainer`, `writer`, `reader`) when `DB` is enabled.
 - **MCP**: `mcp.invoke` Interface OAuth, or an explicit standalone `PUBLISHED_MCP_AUTH_TOKEN` for direct/self-host clients.
 - **Principals and organizations**: Human users and Interface automations are distinct principals even when sharing a subject, disambiguated by `bindingId` and `principalId`. Organization memberships (`/api/v1/orgs/:org/members`) enforce explicit `admin` / `member` roles and protect against removing the last org admin.
+
+### Access tokens
+
+A person creates, sees and revokes their own tokens at `/access-tokens` (`/api/v1/access-tokens`), from a signed-in browser only. A token is a credential of that person, not an identity of its own. Access tokens need the metadata plane (`DB`).
+
+- **Where it works**: `/git/` on the app's own HTTPS origin, and nowhere else. `/api/v1`, `/mcp` and `/internal` refuse it, and a token cannot create, list or revoke tokens. The `tkg_` prefix decides the path before any verification, so a token never reaches Accounts and an Interface credential never reaches the token table.
+- **What it allows**: The person's own repository role, limited to reading (`read`) or to reading and pushing (`write`). Branch protection and required reviews apply as they do to that person. Roles are read on every request and again before refs move, so losing a role stops a push that is already under way. A private repository the person cannot read answers `404`.
+- **What is stored**: A SHA-256 of the value, its last four characters, name, permission, creation, expiry and last use (to the hour). The value is in the create response only, sent with `cache-control: no-store`.
+- **How it ends**: Expiry after 30, 90 or 365 days, revocation, or removal of the person's record. All three take effect on the next request. A person can hold 50 live tokens.
+- **Sign-in bound**: A browser session asks Accounts on every request whether the person may still sign in. Accounts offers no such question about a person who is not present, so a token works only while the last confirmed sign-in is at most 30 days old. Signing in again resumes it. App membership for `internal` repositories is the one seen at that sign-in. To end access sooner, remove the person's role, or make the repository private.
+- **Refusal**: A wrong, expired, revoked or paused token is `401` with `WWW-Authenticate`, whatever the repository, so that Git asks again. Git over HTTPS always needs a credential, also for public repositories.
 
 ## Diff Computation Limits
 
