@@ -5831,6 +5831,22 @@ CREATE TABLE IF NOT EXISTS pull_review_submissions (
 );
 `;
 
+// migrations/0009_code_owner_logins.sql
+var _0009_code_owner_logins_default = `-- Personal logins that may identify a code owner outside their own namespace.
+--
+-- A login is chosen by its holder, so a login claimed after this migration names
+-- a code owner only in repositories under that login; elsewhere CODEOWNERS lists
+-- the verified subject. Logins already held are bound here to the principal that
+-- holds them, so existing CODEOWNERS files keep working. Nothing adds rows later.
+CREATE TABLE IF NOT EXISTS code_owner_logins (
+  login         TEXT PRIMARY KEY COLLATE NOCASE,
+  principal_id  TEXT NOT NULL REFERENCES principals(id) ON DELETE CASCADE
+);
+INSERT OR IGNORE INTO code_owner_logins (login, principal_id)
+  SELECT login, principal_id FROM owners
+   WHERE type = 'user' AND principal_id IS NOT NULL;
+`;
+
 // src/db/migration-sql.ts
 var migrations = [
   { version: "0001", sql: _0001_init_default },
@@ -5840,7 +5856,8 @@ var migrations = [
   { version: "0005", sql: _0005_issue_comment_submissions_default },
   { version: "0006", sql: _0006_issue_submissions_default },
   { version: "0007", sql: _0007_pull_request_submissions_default },
-  { version: "0008", sql: _0008_pull_review_submissions_default }
+  { version: "0008", sql: _0008_pull_review_submissions_default },
+  { version: "0009", sql: _0009_code_owner_logins_default }
 ];
 var migrationSql = migrations.map((migration) => `${migration.sql}
 INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES ('${migration.version}', 0);`).join(`
@@ -11559,10 +11576,15 @@ async function approvedOwnerAliases(db, repoId, reviewerIds) {
               (SELECT o.login
                  FROM owners o
                 WHERE o.principal_id = p.id AND o.type = 'user'
+                  AND (o.id = (SELECT owner_id FROM repositories WHERE id = ?)
+                    OR EXISTS (
+                      SELECT 1 FROM code_owner_logins held
+                       WHERE held.login = o.login AND held.principal_id = p.id
+                    ))
                 ORDER BY o.created_at ASC, o.id ASC
                 LIMIT 1) AS login
          FROM principals p
-        WHERE p.id IN (${placeholders})`, chunk);
+        WHERE p.id IN (${placeholders})`, [repoId, ...chunk]);
     const teams = await db.query(`SELECT DISTINCT tm.principal_id, o.login || '/' || t.slug AS alias
          FROM team_members tm
          JOIN team_repo_access tra ON tra.team_id = tm.team_id

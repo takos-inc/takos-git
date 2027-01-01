@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.6.6 — Code owners are matched by verified identity
+
+- A login claimed after this update counts as a code owner only in repositories
+  under that login. In other repositories, list the person's verified subject in
+  CODEOWNERS. Logins already held keep matching; migration 0009 records them.
+- Before or after updating, check that the logins listed in CODEOWNERS belong to
+  the people you expect.
+- The Edge v2 module pins the rebuilt Worker by commit and SHA-256.
+
 ## v0.6.5 — Change requests stay until their reviewer approves
 
 - With "Dismiss stale reviews" on, new commits now reset approvals only. A request
