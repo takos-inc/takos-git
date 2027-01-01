@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.7.0 — Use Git from your own computer
+
+- Access tokens: a signed-in person creates a token under **Access tokens** in the
+  account menu and uses it as the password for `git clone`, `git fetch` and
+  `git push` over HTTPS. The value is shown once.
+- A token is read only, or read and write. It expires after 30, 90 or 365 days and
+  can be revoked at any time. It gives no more than its owner's role in each
+  repository, and it works only for Git, not for the API or MCP.
+- Tokens pause when their owner has not signed in to Takos Git for 30 days, and
+  work again after the next sign-in.
+- `git fetch` and `git pull` now work when the local repository has many commits
+  that the server must compare. They used to end with a protocol error.
+- Interface OAuth credentials for automation work as before.
+- Updating: install the new version; there is nothing to configure. The Worker adds
+  migration 0010 on its first request and changes no existing data. A Worker of an
+  earlier version keeps working on the updated database, without access tokens.
+- The Edge v2 module pins the rebuilt Worker by commit and SHA-256.
+
 ## v0.6.6 — Code owners are matched by verified identity
 
 - A login claimed after this update counts as a code owner only in repositories
