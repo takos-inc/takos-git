@@ -527,3 +527,83 @@ test("real Git CLI can push, fast-forward, and reclone while force-push is rejec
     rmSync(root, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("real `git pull` completes after short and long fetch negotiations", async () => {
+  expect(gitAvailable()).toBe(true);
+  const env = runtimeEnv(new MemoryBucket());
+  const created = await worker.fetch(
+    new Request("https://git.example/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${MCP_TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "git_repo_create", arguments: { repo: REPO } },
+      }),
+    }),
+    env,
+  );
+  expect(await created.text()).not.toContain('"error"');
+
+  const negotiations: (string | null)[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (request) => {
+      if (request.url.endsWith("/git-upload-pack")) {
+        negotiations.push(request.headers.get("content-encoding"));
+      }
+      return worker.fetch(canonicalWorkerRequest(request), env);
+    },
+  });
+  const root = mkdtempSync(join(tmpdir(), "takos-git-pull-"));
+  const source = join(root, "source");
+  const clone = join(root, "clone");
+  mkdirSync(source);
+  const identity = ["-c", "user.name=Git Fixture", "-c", "user.email=git-fixture@example.test"];
+  const git = async (cwd: string, ...args: string[]) => {
+    const result = await runGit([...identity, ...args], { cwd });
+    expect(result.exitCode, `git ${args[0]}: ${result.stderr}`).toBe(0);
+    return result.stdout.trim();
+  };
+  const commits = async (cwd: string, count: number, label: string) => {
+    for (let index = 0; index < count; index += 1) {
+      await git(cwd, "commit", "-q", "--allow-empty", "-m", `${label} ${index}`);
+    }
+  };
+  const remote = (token: string) =>
+    `http://x:${token}@127.0.0.1:${server.port}/git/${REPO}.git`;
+
+  try {
+    await git(source, "init", "-q", "-b", "main");
+    // More commits than the client puts in its first round.
+    await commits(source, 20, "shared");
+    await git(source, "push", "-q", remote(WRITE_TOKEN), "main");
+    await git(root, "clone", "-q", remote(READ_TOKEN), clone);
+
+    writeFileSync(join(source, "README.md"), "second\n");
+    await git(source, "add", "README.md");
+    await git(source, "commit", "-q", "-m", "second");
+    await git(source, "push", "-q", remote(WRITE_TOKEN), "main");
+    negotiations.length = 0;
+    await git(clone, "pull", "--ff-only", "-q");
+    expect(negotiations.length).toBeGreaterThan(1);
+    expect(readFileSync(join(clone, "README.md"), "utf8")).toBe("second\n");
+
+    // Local-only commits the server does not know push the next rounds over
+    // 1 KiB, which the client sends gzipped.
+    await commits(clone, 60, "local");
+    writeFileSync(join(source, "README.md"), "third\n");
+    await git(source, "commit", "-q", "-a", "-m", "third");
+    await git(source, "push", "-q", remote(WRITE_TOKEN), "main");
+    negotiations.length = 0;
+    await git(clone, "fetch", "-q", "origin");
+    expect(negotiations).toContain("gzip");
+    expect(await git(clone, "rev-parse", "origin/main")).toBe(
+      await git(source, "rev-parse", "main"),
+    );
+    await git(clone, "fsck", "--connectivity-only");
+  } finally {
+    server.stop(true);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 180_000);

@@ -27,6 +27,7 @@ import {
   type GitService,
 } from "./smart-http.ts";
 import { isValidRepoName, repoExists } from "./git/refs-store.ts";
+import { readGitRequestBody } from "./git/request-body.ts";
 import {
   MAX_RECEIVE_PACK_REQUEST_BYTES,
   MAX_UPLOAD_PACK_REQUEST_BYTES,
@@ -732,30 +733,21 @@ async function dispatchRequest(
     service === "git-receive-pack"
       ? MAX_RECEIVE_PACK_REQUEST_BYTES
       : MAX_UPLOAD_PACK_REQUEST_BYTES;
-  const contentLength = Number(request.headers.get("content-length") ?? "0");
-  if (contentLength > maxRequestBytes) {
-    return json(
-      {
-        error:
-          service === "git-receive-pack"
-            ? "receive_pack_too_large"
-            : "upload_pack_too_large",
-      },
-      413,
-    );
+  // Only fetch negotiations arrive gzipped; the Git client streams packs as is.
+  const read = await readGitRequestBody(request, maxRequestBytes, {
+    allowGzip: service === "git-upload-pack",
+  });
+  if (!read.ok) {
+    const prefix =
+      service === "git-receive-pack" ? "receive_pack" : "upload_pack";
+    if (read.reason === "too_large") {
+      return json({ error: `${prefix}_too_large` }, 413);
+    }
+    return read.reason === "unsupported_encoding"
+      ? json({ error: "unsupported_content_encoding" }, 415)
+      : json({ error: `invalid_${prefix}_request` }, 400);
   }
-  const body = new Uint8Array(await request.arrayBuffer());
-  if (body.length > maxRequestBytes) {
-    return json(
-      {
-        error:
-          service === "git-receive-pack"
-            ? "receive_pack_too_large"
-            : "upload_pack_too_large",
-      },
-      413,
-    );
-  }
+  const body = read.bytes;
   if (service === "git-receive-pack") {
     // Best-effort Actions discovery after a successful push. Only wired when the
     // metadata plane is configured, so the clone/push path (and its E2E) is

@@ -52,6 +52,12 @@ const RECEIVE_CAPABILITIES = [
   AGENT,
 ].join(" ");
 const MAX_REF_COMMANDS = 128;
+/**
+ * Most `have` lines one negotiation round looks up. Clients send their newest
+ * commits first and give up after 256 misses, so a larger lookup finds nothing.
+ */
+const MAX_NEGOTIATED_HAVES = 256;
+const HAVE_LOOKUP_BATCH = 32;
 
 export type GitService = "git-upload-pack" | "git-receive-pack";
 
@@ -101,7 +107,9 @@ async function advertisedRefs(
 }
 
 function buildUploadAdvertisement(refs: AdvertisedRefs): Uint8Array {
-  const capParts = [AGENT, "object-format=sha1"];
+  // Stateless HTTP negotiation needs the detailed ACK form: it tells the client
+  // which commits to repeat in its next request.
+  const capParts = ["multi_ack_detailed", "object-format=sha1", AGENT];
   if (refs.headSymref) capParts.unshift(`symref=HEAD:${refs.headSymref}`);
   const caps = capParts.join(" ");
   const parts: Uint8Array[] = [
@@ -143,9 +151,11 @@ function buildReceiveAdvertisement(refs: AdvertisedRefs): Uint8Array {
 function parseUploadPackRequest(body: Uint8Array): {
   wants: string[];
   haves: string[];
+  done: boolean;
 } {
   const wants: string[] = [];
   const haves: string[] = [];
+  let done = false;
   const decoder = new TextDecoder();
   for (const line of parsePktLines(body)) {
     if (!line.payload) continue;
@@ -156,9 +166,38 @@ function parseUploadPackRequest(body: Uint8Array): {
     } else if (text.startsWith("have ")) {
       const sha = text.slice(5, 45);
       if (OID.test(sha)) haves.push(sha);
+    } else if (text === "done") {
+      done = true;
     }
   }
-  return { wants, haves };
+  return { wants, haves, done };
+}
+
+/** The client's commits that this repository also has, in the order sent. */
+async function commonCommits(
+  objectStore: ObjectStoreBinding,
+  haves: readonly string[],
+): Promise<string[]> {
+  const candidates = [...new Set(haves)].slice(0, MAX_NEGOTIATED_HAVES);
+  const common: string[] = [];
+  for (let start = 0; start < candidates.length; start += HAVE_LOOKUP_BATCH) {
+    const batch = candidates.slice(start, start + HAVE_LOOKUP_BATCH);
+    const present = await Promise.all(
+      batch.map((sha) => objectExists(objectStore, sha)),
+    );
+    common.push(...batch.filter((_, index) => present[index]));
+  }
+  return common;
+}
+
+function uploadPackResult(body: Uint8Array): Response {
+  return new Response(bytesToBody(body), {
+    status: 200,
+    headers: {
+      "content-type": "application/x-git-upload-pack-result",
+      "cache-control": "no-cache",
+    },
+  });
 }
 
 export async function handleInfoRefs(
@@ -195,7 +234,7 @@ export async function handleUploadPack(
   } catch {
     return json({ error: "invalid_upload_pack_request" }, 400);
   }
-  const { wants, haves } = parsed;
+  const { wants, haves, done } = parsed;
   if (wants.length === 0) return json({ error: "no_wants" }, 400);
 
   // Every want must be a tip advertised by this repository. The object store
@@ -203,6 +242,18 @@ export async function handleUploadPack(
   const refs = await advertisedRefs(bucket, repo);
   for (const want of wants) {
     if (!refs.tips.has(want)) return json({ error: "invalid_want" }, 400);
+  }
+
+  const common = await commonCommits(objectStore, haves);
+  // Without `done` the client is still negotiating. It expects only
+  // acknowledgements; a pack here would break an ordinary `git pull`.
+  if (!done) {
+    return uploadPackResult(
+      concatBytes(
+        ...common.map((sha) => pktLineString(`ACK ${sha} common\n`)),
+        pktLineString("NAK\n"),
+      ),
+    );
   }
 
   let pack: Uint8Array;
@@ -224,14 +275,10 @@ export async function handleUploadPack(
     return json({ error: "repository_incomplete" }, 500);
   }
 
-  const response = concatBytes(pktLineString("NAK\n"), pack);
-  return new Response(bytesToBody(response), {
-    status: 200,
-    headers: {
-      "content-type": "application/x-git-upload-pack-result",
-      "cache-control": "no-cache",
-    },
-  });
+  const last = common.at(-1);
+  return uploadPackResult(
+    concatBytes(pktLineString(last ? `ACK ${last}\n` : "NAK\n"), pack),
+  );
 }
 
 interface RefCommand {
