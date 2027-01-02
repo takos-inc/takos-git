@@ -1,4 +1,5 @@
-const MAX_USERINFO_BYTES = 64 * 1024;
+import { readUserInfo } from "./userinfo.ts";
+
 const MAX_INTERFACE_BEARER_LENGTH = 8_192;
 const MAX_EVIDENCE_ID_LENGTH = 512;
 const INTERFACE_TOKEN_PREFIX = "taksrv_";
@@ -132,39 +133,6 @@ export function hasValidInterfaceOAuthConfiguration(input: {
   );
 }
 
-async function readBoundedJson(response: Response): Promise<unknown> {
-  const contentLength = response.headers.get("content-length");
-  if (contentLength && Number(contentLength) > MAX_USERINFO_BYTES) return null;
-
-  const reader = response.body?.getReader();
-  if (!reader) return null;
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    total += value.byteLength;
-    if (total > MAX_USERINFO_BYTES) {
-      await reader.cancel();
-      return null;
-    }
-    chunks.push(value);
-  }
-
-  const body = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  try {
-    return JSON.parse(new TextDecoder().decode(body));
-  } catch {
-    return null;
-  }
-}
-
 /**
  * The proven identity behind an invocation-only Interface OAuth credential.
  *
@@ -182,7 +150,8 @@ export type InterfaceCredential =
       readonly interfaceBindingId: string;
       readonly resolvedRevision: number;
     }
-  | { readonly ok: false };
+  /** `unavailable`: the sign-in service did not answer, so nothing was refused. */
+  | { readonly ok: false; readonly unavailable?: true };
 
 /**
  * Validate one invocation-only Takosumi Interface OAuth credential, returning the
@@ -225,51 +194,39 @@ export async function verifyInterfaceOAuthCredential(
     return { ok: false };
   }
 
-  try {
-    const response = await (options.fetchImpl ?? fetch)(endpoint, {
-      method: "GET",
-      headers: {
-        accept: "application/json",
-        authorization: `Bearer ${token}`,
-      },
-      redirect: "manual",
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (response.status !== 200) return { ok: false };
-
-    const claims = await readBoundedJson(response);
-    if (!isRecord(claims) || !isRecord(claims.takosumi)) return { ok: false };
-    const evidence = claims.takosumi;
-    const valid =
-      claims.token_use === "interface_oauth" &&
-      boundedId(claims.sub) &&
-      claims.aud === expectedAudience &&
-      claims.scope === expectedPermission &&
-      (expectedCapsuleId !== undefined ||
-        evidence.workspace_id === expectedWorkspaceId) &&
-      (evidence.workspace_id === undefined ||
-        (boundedId(evidence.workspace_id) &&
-          (expectedWorkspaceId === undefined ||
-            evidence.workspace_id === expectedWorkspaceId))) &&
-      boundedId(evidence.capsule_id) &&
-      (expectedCapsuleId === undefined ||
-        evidence.capsule_id === expectedCapsuleId) &&
-      boundedId(evidence.interface_id) &&
-      boundedId(evidence.interface_binding_id) &&
-      Number.isSafeInteger(evidence.interface_resolved_revision) &&
-      (evidence.interface_resolved_revision as number) > 0;
-    if (!valid) return { ok: false };
-    return {
-      ok: true,
-      subject: claims.sub as string,
-      scope: claims.scope as string,
-      interfaceId: evidence.interface_id as string,
-      interfaceBindingId: evidence.interface_binding_id as string,
-      resolvedRevision: evidence.interface_resolved_revision as number,
-    };
-  } catch {
-    return { ok: false };
-  }
+  const reply = await readUserInfo(endpoint, token, options.fetchImpl);
+  if (reply.kind === "unavailable") return { ok: false, unavailable: true };
+  if (reply.kind === "refused") return { ok: false };
+  const claims = reply.claims;
+  if (!isRecord(claims) || !isRecord(claims.takosumi)) return { ok: false };
+  const evidence = claims.takosumi;
+  const valid =
+    claims.token_use === "interface_oauth" &&
+    boundedId(claims.sub) &&
+    claims.aud === expectedAudience &&
+    claims.scope === expectedPermission &&
+    (expectedCapsuleId !== undefined ||
+      evidence.workspace_id === expectedWorkspaceId) &&
+    (evidence.workspace_id === undefined ||
+      (boundedId(evidence.workspace_id) &&
+        (expectedWorkspaceId === undefined ||
+          evidence.workspace_id === expectedWorkspaceId))) &&
+    boundedId(evidence.capsule_id) &&
+    (expectedCapsuleId === undefined ||
+      evidence.capsule_id === expectedCapsuleId) &&
+    boundedId(evidence.interface_id) &&
+    boundedId(evidence.interface_binding_id) &&
+    Number.isSafeInteger(evidence.interface_resolved_revision) &&
+    (evidence.interface_resolved_revision as number) > 0;
+  if (!valid) return { ok: false };
+  return {
+    ok: true,
+    subject: claims.sub as string,
+    scope: claims.scope as string,
+    interfaceId: evidence.interface_id as string,
+    interfaceBindingId: evidence.interface_binding_id as string,
+    resolvedRevision: evidence.interface_resolved_revision as number,
+  };
 }
 
 /**

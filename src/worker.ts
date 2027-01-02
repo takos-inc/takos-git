@@ -41,6 +41,7 @@ import {
   interfaceAudience,
   verifyInterfaceOAuthCredential,
 } from "./interface-oauth-auth.ts";
+import { accountsUnavailable } from "./userinfo.ts";
 import { routes } from "./router.ts";
 import { hasEmbeddedSpa, serveEmbeddedAsset } from "./spa-assets.ts";
 import { createDbClient, type D1Database, type DbClient } from "./db/index.ts";
@@ -665,7 +666,9 @@ async function authorizeInterfaceCredential(
       ...(interfaceUserInfoFetch ? { fetchImpl: interfaceUserInfoFetch } : {}),
     },
   );
-  if (!credential.ok) return unauthorized();
+  if (!credential.ok) {
+    return credential.unavailable ? accountsUnavailable() : unauthorized();
+  }
 
   // Per-repo ACL, layered AFTER the exact-scope gate and ONLY when the D1
   // metadata plane is present (D1-optional graceful degradation). Without DB

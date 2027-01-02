@@ -39,6 +39,7 @@ import {
   verifyInterfaceOAuthCredential,
 } from "../../interface-oauth-auth.ts";
 import type { RouteContext } from "../../router.ts";
+import { ACCOUNTS_RETRY_AFTER } from "../../userinfo.ts";
 import { errorResponse } from "./http.ts";
 
 const BROWSER_SCOPES: ReadonlySet<string> = new Set(Object.values(SCOPES));
@@ -179,6 +180,15 @@ export async function resolveIdentity(
           : {}),
       },
     );
+    if (!credential.ok && credential.unavailable) {
+      return errorResponse(
+        503,
+        "accounts_unavailable",
+        "Accounts could not verify this credential.",
+        undefined,
+        ACCOUNTS_RETRY_AFTER,
+      );
+    }
     if (!credential.ok) {
       return errorResponse(401, "unauthorized", "Invalid credential.", undefined, {
         "www-authenticate": 'Bearer realm="Takos Git Hosting"',

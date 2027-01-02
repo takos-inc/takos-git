@@ -5,6 +5,7 @@ import {
   interfaceAudience,
   verifyInterfaceOAuthCredential,
 } from "./interface-oauth-auth.ts";
+import { accountsUnavailable } from "./userinfo.ts";
 import {
   createRepo,
   isValidRepoName,
@@ -176,6 +177,7 @@ async function authorize(
         bindingId: credential.interfaceBindingId,
       };
     }
+    if (credential.unavailable) return accountsUnavailable();
   }
   return unauthorized();
 }

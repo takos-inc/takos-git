@@ -1,3 +1,6 @@
+import { renderSignInFailurePage, type SignInFailure } from "./sign-in-failure-page.ts";
+import { ACCOUNTS_RETRY_AFTER, readUserInfo } from "./userinfo.ts";
+
 const SESSION_COOKIE = "takos_git_session";
 const STATE_COOKIE = "takos_git_oauth_state";
 const SESSION_MAX_AGE_SECONDS = 12 * 60 * 60;
@@ -525,9 +528,10 @@ async function exchangeCode(
   });
   const clientSecret = configuredValue(env.OIDC_CLIENT_SECRET);
   if (clientSecret) body.set("client_secret", clientSecret);
-  let response: Response;
+  // Never repeated: a code works once, and a lost answer may have spent it.
+  let payload: unknown;
   try {
-    response = await fetchImpl(endpoint(issuer, "/oauth/token"), {
+    const response = await fetchImpl(endpoint(issuer, "/oauth/token"), {
       method: "POST",
       headers: {
         accept: "application/json",
@@ -537,13 +541,13 @@ async function exchangeCode(
       redirect: "manual",
       signal: AbortSignal.timeout(OAUTH_FETCH_TIMEOUT_MS),
     });
+    if (response.status >= 500) return { kind: "unavailable" };
+    if (response.status !== 200) return { kind: "invalid" };
+    payload = await readBoundedJson(response);
   } catch {
     return { kind: "unavailable" };
   }
-  if (response.status >= 500) return { kind: "unavailable" };
-  if (response.status !== 200) return { kind: "invalid" };
-  const payload = await readBoundedJson(response);
-  if (!payload || typeof payload !== "object") return { kind: "invalid" };
+  if (!payload || typeof payload !== "object") return { kind: "unavailable" };
   const accessToken = (payload as Record<string, unknown>).access_token;
   return typeof accessToken === "string" &&
     accessToken.length <= MAX_ACCESS_TOKEN_LENGTH &&
@@ -560,30 +564,23 @@ async function fetchUserInfo(
 ): Promise<UserInfoReadResult> {
   const issuer = issuerBase(env.OIDC_ISSUER_URL);
   if (!issuer) return { kind: "invalid" };
-  let response: Response;
-  try {
-    response = await fetchImpl(endpoint(issuer, "/oauth/userinfo"), {
-      method: "GET",
-      headers: {
-        accept: "application/json",
-        authorization: `Bearer ${accessToken}`,
-      },
-      redirect: "manual",
-      signal: AbortSignal.timeout(OAUTH_FETCH_TIMEOUT_MS),
-    });
-  } catch {
-    return { kind: "unavailable" };
-  }
-  if (response.status === 401) return { kind: "unauthorized" };
-  if (response.status !== 200) return { kind: "unavailable" };
-  const payload = await readBoundedJson(response);
+  const reply = await readUserInfo(
+    endpoint(issuer, "/oauth/userinfo"),
+    accessToken,
+    fetchImpl,
+  );
+  if (reply.kind === "unavailable") return { kind: "unavailable" };
+  if (reply.kind === "refused")
+    return { kind: reply.status === 401 ? "unauthorized" : "invalid" };
+  const payload = reply.claims;
+  // A reply that names nobody is not a refusal.
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    return { kind: "invalid" };
+    return { kind: "unavailable" };
   }
   const claims = payload as Record<string, unknown>;
   const subject = typeof claims.sub === "string" ? claims.sub.trim() : "";
-  if (subject === "" || subject.length > 512 || /\s/u.test(subject))
-    return { kind: "invalid" };
+  if (subject === "") return { kind: "unavailable" };
+  if (subject.length > 512 || /\s/u.test(subject)) return { kind: "invalid" };
   const workspaceIds = normalizeWorkspaceIds(claims.workspace_memberships);
   const originalWorkspaceIds = new Set(workspaceIds);
   const takosumi = claims.takosumi;
@@ -788,6 +785,7 @@ export function unavailableBrowserSessionResponse(
       message: "Accounts could not verify this session.",
     },
     503,
+    ACCOUNTS_RETRY_AFTER,
   );
 }
 
@@ -799,6 +797,36 @@ function json(body: unknown, status = 200, headers?: HeadersInit): Response {
     status,
     headers: responseHeaders,
   });
+}
+
+/**
+ * A browser lands on the callback by navigation, so it gets a page that says
+ * what happened and how to sign in again. Every other client gets JSON.
+ */
+function callbackFailure(
+  request: Request,
+  failure: SignInFailure,
+  error: string,
+  status: number,
+): Response {
+  const response = json({ error }, status, {
+    "set-cookie": clearCookie(request, STATE_COOKIE),
+  });
+  if (!request.headers.get("accept")?.includes("text/html")) return response;
+  const headers = new Headers(response.headers);
+  headers.set("content-type", "text/html; charset=utf-8");
+  headers.set(
+    "content-security-policy",
+    "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+  );
+  headers.set("x-content-type-options", "nosniff");
+  headers.set("x-frame-options", "DENY");
+  headers.set("referrer-policy", "no-referrer");
+  const language = request.headers.get("accept-language")?.trim() ?? "";
+  return new Response(
+    renderSignInFailurePage(failure, /^ja\b/iu.test(language) ? "ja" : "en"),
+    { status, headers },
+  );
 }
 
 function authUnavailable(env: BrowserAuthEnv, requestUrl?: string): Response {
@@ -919,9 +947,7 @@ export async function handleBrowserAuth(
       !(await timingSafeEqual(state.state, returnedState)) ||
       state.expiresAt <= Math.floor(Date.now() / 1000)
     ) {
-      return json({ error: "invalid_oauth_state" }, 400, {
-        "set-cookie": clearCookie(request, STATE_COOKIE),
-      });
+      return callbackFailure(request, "restart", "invalid_oauth_state", 400);
     }
     const tokenResult = await exchangeCode(
       env,
@@ -931,27 +957,20 @@ export async function handleBrowserAuth(
       request.url,
     );
     if (tokenResult.kind === "unavailable") {
-      return json({ error: "accounts_unavailable" }, 503, {
-        "set-cookie": clearCookie(request, STATE_COOKIE),
-      });
+      return callbackFailure(request, "unconfirmed", "accounts_unavailable", 503);
     }
-    const accessToken =
-      tokenResult.kind === "token" ? tokenResult.accessToken : null;
-    const userInfo = accessToken
-      ? await fetchUserInfo(env, accessToken, fetchImpl)
-      : null;
+    if (tokenResult.kind === "invalid") {
+      return callbackFailure(request, "unconfirmed", "invalid_userinfo", 403);
+    }
+    const userInfo = await fetchUserInfo(env, tokenResult.accessToken, fetchImpl);
+    if (userInfo.kind === "unavailable") {
+      return callbackFailure(request, "unconfirmed", "accounts_unavailable", 503);
+    }
+    if (userInfo.kind !== "user") {
+      return callbackFailure(request, "denied", "invalid_userinfo", 403);
+    }
+    const user = userInfo.user;
     const expectedWorkspaceId = configuredValue(env.APP_WORKSPACE_ID);
-    if (userInfo?.kind === "unavailable") {
-      return json({ error: "accounts_unavailable" }, 503, {
-        "set-cookie": clearCookie(request, STATE_COOKIE),
-      });
-    }
-    const user = userInfo?.kind === "user" ? userInfo.user : null;
-    if (!user) {
-      return json({ error: "invalid_userinfo" }, 403, {
-        "set-cookie": clearCookie(request, STATE_COOKIE),
-      });
-    }
     const session = await sealSession(
       {
         subject: user.subject,
@@ -962,7 +981,7 @@ export async function handleBrowserAuth(
           expectedWorkspaceId && user.workspaceIds.includes(expectedWorkspaceId)
             ? [expectedWorkspaceId]
             : [],
-        accessToken: accessToken as string,
+        accessToken: tokenResult.accessToken,
         expiresAt: Math.floor(Date.now() / 1000) + SESSION_MAX_AGE_SECONDS,
       } satisfies StoredSession,
       env,

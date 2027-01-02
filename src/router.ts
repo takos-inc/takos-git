@@ -48,6 +48,7 @@ import {
   interfaceAudience,
   verifyInterfaceOAuthCredential,
 } from "./interface-oauth-auth.ts";
+import { ACCOUNTS_RETRY_AFTER } from "./userinfo.ts";
 
 // ============================================================================
 // Env + context
@@ -454,6 +455,17 @@ async function authenticate(
         : {}),
     },
   );
+  if (!credential.ok && credential.unavailable) {
+    return {
+      ok: false,
+      response: errorResponse(
+        503,
+        "accounts_unavailable",
+        "Accounts could not verify this credential.",
+        ACCOUNTS_RETRY_AFTER,
+      ),
+    };
+  }
   if (!credential.ok) {
     return {
       ok: false,
