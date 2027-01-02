@@ -6,11 +6,15 @@
  * where one asynchronous call costs more than the hash itself.
  */
 
+const HEX = Array.from({ length: 256 }, (_, byte) =>
+  byte.toString(16).padStart(2, "0"),
+);
+
 /** Convert a Uint8Array to a lowercase hex string. */
 export function bytesToHex(bytes: Uint8Array): string {
-  return Array.from(bytes)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) hex += HEX[bytes[i]];
+  return hex;
 }
 
 /** Convert a hex string to a Uint8Array. */
@@ -53,100 +57,156 @@ export function concatBytes(...arrays: Uint8Array[]): Uint8Array {
   return result;
 }
 
+const INITIAL_STATE = Int32Array.of(
+  0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0,
+);
+const words = new Int32Array(80);
+
+/**
+ * Add the blocks of `data` from `start` to `end` to `state`. Five steps are
+ * written out, because after five each variable has its own place again.
+ */
+function addBlocks(
+  state: Int32Array,
+  data: Uint8Array,
+  start: number,
+  end: number,
+): void {
+  const w = words;
+  let h0 = state[0];
+  let h1 = state[1];
+  let h2 = state[2];
+  let h3 = state[3];
+  let h4 = state[4];
+  for (let block = start; block < end; block += 64) {
+    for (let i = 0, p = block; i < 16; i++, p += 4) {
+      w[i] =
+        (data[p] << 24) | (data[p + 1] << 16) | (data[p + 2] << 8) | data[p + 3];
+    }
+    for (let i = 16; i < 80; i++) {
+      const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+      w[i] = (x << 1) | (x >>> 31);
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    for (let i = 0; i < 20; i += 5) {
+      e = (((a << 5) | (a >>> 27)) + (d ^ (b & (c ^ d))) + e + w[i] + 0x5a827999) | 0;
+      b = (b << 30) | (b >>> 2);
+      d = (((e << 5) | (e >>> 27)) + (c ^ (a & (b ^ c))) + d + w[i + 1] + 0x5a827999) | 0;
+      a = (a << 30) | (a >>> 2);
+      c = (((d << 5) | (d >>> 27)) + (b ^ (e & (a ^ b))) + c + w[i + 2] + 0x5a827999) | 0;
+      e = (e << 30) | (e >>> 2);
+      b = (((c << 5) | (c >>> 27)) + (a ^ (d & (e ^ a))) + b + w[i + 3] + 0x5a827999) | 0;
+      d = (d << 30) | (d >>> 2);
+      a = (((b << 5) | (b >>> 27)) + (e ^ (c & (d ^ e))) + a + w[i + 4] + 0x5a827999) | 0;
+      c = (c << 30) | (c >>> 2);
+    }
+    for (let i = 20; i < 40; i += 5) {
+      e = (((a << 5) | (a >>> 27)) + (b ^ c ^ d) + e + w[i] + 0x6ed9eba1) | 0;
+      b = (b << 30) | (b >>> 2);
+      d = (((e << 5) | (e >>> 27)) + (a ^ b ^ c) + d + w[i + 1] + 0x6ed9eba1) | 0;
+      a = (a << 30) | (a >>> 2);
+      c = (((d << 5) | (d >>> 27)) + (e ^ a ^ b) + c + w[i + 2] + 0x6ed9eba1) | 0;
+      e = (e << 30) | (e >>> 2);
+      b = (((c << 5) | (c >>> 27)) + (d ^ e ^ a) + b + w[i + 3] + 0x6ed9eba1) | 0;
+      d = (d << 30) | (d >>> 2);
+      a = (((b << 5) | (b >>> 27)) + (c ^ d ^ e) + a + w[i + 4] + 0x6ed9eba1) | 0;
+      c = (c << 30) | (c >>> 2);
+    }
+    for (let i = 40; i < 60; i += 5) {
+      e = (((a << 5) | (a >>> 27)) + ((b & c) | (d & (b | c))) + e + w[i] - 0x70e44324) | 0;
+      b = (b << 30) | (b >>> 2);
+      d = (((e << 5) | (e >>> 27)) + ((a & b) | (c & (a | b))) + d + w[i + 1] - 0x70e44324) | 0;
+      a = (a << 30) | (a >>> 2);
+      c = (((d << 5) | (d >>> 27)) + ((e & a) | (b & (e | a))) + c + w[i + 2] - 0x70e44324) | 0;
+      e = (e << 30) | (e >>> 2);
+      b = (((c << 5) | (c >>> 27)) + ((d & e) | (a & (d | e))) + b + w[i + 3] - 0x70e44324) | 0;
+      d = (d << 30) | (d >>> 2);
+      a = (((b << 5) | (b >>> 27)) + ((c & d) | (e & (c | d))) + a + w[i + 4] - 0x70e44324) | 0;
+      c = (c << 30) | (c >>> 2);
+    }
+    for (let i = 60; i < 80; i += 5) {
+      e = (((a << 5) | (a >>> 27)) + (b ^ c ^ d) + e + w[i] - 0x359d3e2a) | 0;
+      b = (b << 30) | (b >>> 2);
+      d = (((e << 5) | (e >>> 27)) + (a ^ b ^ c) + d + w[i + 1] - 0x359d3e2a) | 0;
+      a = (a << 30) | (a >>> 2);
+      c = (((d << 5) | (d >>> 27)) + (e ^ a ^ b) + c + w[i + 2] - 0x359d3e2a) | 0;
+      e = (e << 30) | (e >>> 2);
+      b = (((c << 5) | (c >>> 27)) + (d ^ e ^ a) + b + w[i + 3] - 0x359d3e2a) | 0;
+      d = (d << 30) | (d >>> 2);
+      a = (((b << 5) | (b >>> 27)) + (c ^ d ^ e) + a + w[i + 4] - 0x359d3e2a) | 0;
+      c = (c << 30) | (c >>> 2);
+    }
+    h0 = (h0 + a) | 0;
+    h1 = (h1 + b) | 0;
+    h2 = (h2 + c) | 0;
+    h3 = (h3 + d) | 0;
+    h4 = (h4 + e) | 0;
+  }
+  state[0] = h0;
+  state[1] = h1;
+  state[2] = h2;
+  state[3] = h3;
+  state[4] = h4;
+}
+
+/** A hash that is fed piece by piece. */
 export class Sha1 {
-  readonly #state = new Uint32Array([
-    0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0,
-  ]);
-  readonly #words = new Int32Array(80);
-  readonly #tail = new Uint8Array(64);
+  readonly #state = INITIAL_STATE.slice();
+  // The last piece may leave room for the end mark and the length.
+  readonly #tail = new Uint8Array(128);
   #tailLength = 0;
   #length = 0;
+
+  /** Forget everything, for the next input. */
+  reset(): this {
+    this.#state.set(INITIAL_STATE);
+    this.#tailLength = 0;
+    this.#length = 0;
+    return this;
+  }
 
   update(data: Uint8Array): this {
     this.#length += data.length;
     let offset = 0;
     if (this.#tailLength > 0) {
       offset = Math.min(64 - this.#tailLength, data.length);
-      this.#tail.set(data.subarray(0, offset), this.#tailLength);
-      this.#tailLength += offset;
+      this.#keep(data, 0, offset);
       if (this.#tailLength < 64) return this;
-      this.#blocks(this.#tail, 0, 64);
+      addBlocks(this.#state, this.#tail, 0, 64);
       this.#tailLength = 0;
     }
     const end = offset + ((data.length - offset) & ~63);
-    this.#blocks(data, offset, end);
-    if (end < data.length) {
-      this.#tail.set(data.subarray(end));
-      this.#tailLength = data.length - end;
-    }
+    addBlocks(this.#state, data, offset, end);
+    this.#keep(data, end, data.length);
     return this;
   }
 
   /** The 20-byte hash. Ends the calculation. */
   digest(): Uint8Array {
-    const length = this.#length;
-    const padding = new Uint8Array(
-      (this.#tailLength < 56 ? 64 : 128) - this.#tailLength,
-    );
-    padding[0] = 0x80;
-    const view = new DataView(padding.buffer);
-    view.setUint32(padding.length - 8, Math.floor(length / 2 ** 29));
-    view.setUint32(padding.length - 4, (length * 8) % 2 ** 32);
-    this.update(padding);
-    const result = new Uint8Array(20);
-    const out = new DataView(result.buffer);
-    for (let i = 0; i < 5; i++) out.setUint32(i * 4, this.#state[i]);
-    return result;
+    const tail = this.#tail;
+    const end = this.#tailLength < 56 ? 64 : 128;
+    tail.fill(0, this.#tailLength, end);
+    tail[this.#tailLength] = 0x80;
+    for (let i = 1, bits = this.#length * 8; bits > 0; i++) {
+      tail[end - i] = bits % 256;
+      bits = Math.floor(bits / 256);
+    }
+    addBlocks(this.#state, tail, 0, end);
+    const hash = new Uint8Array(20);
+    for (let i = 0; i < 20; i++) {
+      hash[i] = this.#state[i >> 2] >>> (24 - (i & 3) * 8);
+    }
+    return hash;
   }
 
-  #blocks(data: Uint8Array, start: number, end: number): void {
-    const w = this.#words;
-    const state = this.#state;
-    let h0 = state[0] | 0;
-    let h1 = state[1] | 0;
-    let h2 = state[2] | 0;
-    let h3 = state[3] | 0;
-    let h4 = state[4] | 0;
-    for (let block = start; block < end; block += 64) {
-      for (let i = 0, p = block; i < 16; i++, p += 4) {
-        w[i] =
-          (data[p] << 24) | (data[p + 1] << 16) | (data[p + 2] << 8) | data[p + 3];
-      }
-      for (let i = 16; i < 80; i++) {
-        const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
-        w[i] = (x << 1) | (x >>> 31);
-      }
-      let a = h0;
-      let b = h1;
-      let c = h2;
-      let d = h3;
-      let e = h4;
-      for (let i = 0; i < 80; i++) {
-        const mix =
-          i < 20
-            ? (d ^ (b & (c ^ d))) + 0x5a827999
-            : i < 40
-              ? (b ^ c ^ d) + 0x6ed9eba1
-              : i < 60
-                ? ((b & c) | (d & (b | c))) + 0x8f1bbcdc
-                : (b ^ c ^ d) + 0xca62c1d6;
-        const next = (((a << 5) | (a >>> 27)) + mix + e + w[i]) | 0;
-        e = d;
-        d = c;
-        c = (b << 30) | (b >>> 2);
-        b = a;
-        a = next;
-      }
-      h0 = (h0 + a) | 0;
-      h1 = (h1 + b) | 0;
-      h2 = (h2 + c) | 0;
-      h3 = (h3 + d) | 0;
-      h4 = (h4 + e) | 0;
-    }
-    state[0] = h0;
-    state[1] = h1;
-    state[2] = h2;
-    state[3] = h3;
-    state[4] = h4;
+  #keep(data: Uint8Array, from: number, to: number): void {
+    const tail = this.#tail;
+    let length = this.#tailLength;
+    while (from < to) tail[length++] = data[from++];
+    this.#tailLength = length;
   }
 }

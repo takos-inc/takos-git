@@ -248,6 +248,14 @@ export class PackIndex {
     return id;
   }
 
+  idBytes(ordinal: number): Uint8Array {
+    const bytes = new Uint8Array(20);
+    for (let i = 0; i < 20; i++) {
+      bytes[i] = this.#ids[ordinal * 5 + (i >> 2)] >>> (24 - (i & 3) * 8);
+    }
+    return bytes;
+  }
+
   // --- Objects ---------------------------------------------------------------
 
   /** Held by a pack in the bucket. */

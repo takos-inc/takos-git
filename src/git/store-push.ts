@@ -232,7 +232,7 @@ async function receiveObjects(
         const base = index.base(ordinal);
         const header =
           base >= 0
-            ? packDeltaHeader(size, index.id(base))
+            ? packDeltaHeader(size, index.idBytes(base))
             : encodePackObjectHeader(index.typeNumber(ordinal), size);
         yield [ordinal, [header, bytes]];
       }

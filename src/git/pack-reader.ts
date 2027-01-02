@@ -13,8 +13,9 @@
 
 import type { GitObjectType } from "./git-objects.ts";
 import { ByteCache } from "./byte-cache.ts";
+import { inflateZlibInto } from "./inflate-raw.ts";
 import { hashObject, ObjectHasher } from "./object.ts";
-import { inflateZlibAt } from "./inflate-raw.ts";
+import { ObjectArena } from "./object-arena.ts";
 import {
   GitResourceLimitError,
   MAX_DELTA_DEPTH,
@@ -46,6 +47,7 @@ const BASE_TYPE_BY_NUMBER: Record<number, GitObjectType> = {
 
 const ALL_TYPES: readonly GitObjectType[] = ["blob", "tree", "commit", "tag"];
 
+const PACK_HEADER_BYTES = 12;
 const TEXT_DECODER = new TextDecoder();
 
 export interface UnpackedObject {
@@ -143,30 +145,37 @@ function readDeltaSize(
   return { value, next: offset };
 }
 
-/**
- * Apply a git delta (`delta`) against `base`, returning the reconstructed
- * target. Copy ops (high bit set) reference ranges of `base`; insert ops (high
- * bit clear) carry 1..127 literal bytes.
- */
-export function applyDelta(
-  base: Uint8Array,
+/** Sizes that a delta begins with, checked, and where its instructions start. */
+function readDeltaHeader(
   delta: Uint8Array,
-  maxTargetBytes = MAX_GIT_OBJECT_BYTES,
-): Uint8Array {
-  const srcRead = readDeltaSize(delta, 0);
-  if (srcRead.value !== base.length) {
+  baseSize: number,
+  maxTargetBytes: number,
+): { targetSize: number; start: number } {
+  const source = readDeltaSize(delta, 0);
+  if (source.value !== baseSize) {
     throw new Error("delta: source size mismatch");
   }
-  const tgtRead = readDeltaSize(delta, srcRead.next);
-  const targetSize = tgtRead.value;
-  if (targetSize > maxTargetBytes) {
+  const target = readDeltaSize(delta, source.next);
+  if (target.value > maxTargetBytes) {
     throw new GitResourceLimitError(
       `delta: target exceeds the ${maxTargetBytes}-byte limit`,
     );
   }
-  const out = new Uint8Array(targetSize);
+  return { targetSize: target.value, start: target.next };
+}
 
-  let p = tgtRead.next;
+/**
+ * Write what the instructions of `delta` from `p` on make of `base` to `out`,
+ * which they have to fill exactly. Copy ops (high bit set) reference ranges of
+ * `base`; insert ops (high bit clear) carry 1..127 literal bytes.
+ */
+function runDelta(
+  base: Uint8Array,
+  delta: Uint8Array,
+  p: number,
+  out: Uint8Array,
+): void {
+  const targetSize = out.length;
   let outPos = 0;
   while (p < delta.length) {
     const op = delta[p++];
@@ -199,13 +208,12 @@ export function applyDelta(
       }
     } else if (op !== 0) {
       // Insert `op` literal bytes.
-      if (p + op > delta.length) throw new Error("delta: truncated insert op");
+      const end = p + op;
+      if (end > delta.length) throw new Error("delta: truncated insert op");
       if (outPos + op > targetSize) {
         throw new Error("delta: insert overflows target");
       }
-      out.set(delta.subarray(p, p + op), outPos);
-      p += op;
-      outPos += op;
+      while (p < end) out[outPos++] = delta[p++];
     } else {
       throw new Error("delta: opcode 0x00 is reserved");
     }
@@ -214,6 +222,19 @@ export function applyDelta(
   if (outPos !== targetSize) {
     throw new Error("delta: reconstructed size mismatch");
   }
+}
+
+/** Apply a git delta against `base`, returning the reconstructed target. */
+export function applyDelta(
+  base: Uint8Array,
+  delta: Uint8Array,
+  maxTargetBytes: number = MAX_GIT_OBJECT_BYTES,
+): Uint8Array {
+  const { targetSize, start } = readDeltaHeader(
+    delta, base.length, maxTargetBytes,
+  );
+  const out = new Uint8Array(targetSize);
+  runDelta(base, delta, start, out);
   return out;
 }
 
@@ -245,6 +266,7 @@ export interface RestoredObject {
   /** Position in the pack, counted from 0. */
   readonly entry: number;
   readonly type: GitObjectType;
+  /** Valid until the call that got it returns; its memory is used again. */
   readonly content: Uint8Array;
   readonly id: Uint8Array;
   readonly base: DeltaBase | null;
@@ -268,7 +290,7 @@ export interface ReadOptions {
  * Reads a pack without keeping all of its objects in memory.
  *
  * Every object is restored, hashed and reported once. Only a bounded number of
- * bytes stays cached to apply the next deltas to; what was dropped is restored
+ * bytes stays at hand to apply the next deltas to; what was dropped is restored
  * again when needed, and all restoring counts towards one limit.
  */
 export class PackReader {
@@ -276,6 +298,7 @@ export class PackReader {
   readonly #pack: Uint8Array;
   readonly #types: Uint8Array;
   readonly #sizes: Uint32Array;
+  /** Where the compressed bytes of each entry start and end. */
   readonly #starts: Uint32Array;
   readonly #ends: Uint32Array;
   readonly #baseEntries: Int32Array;
@@ -283,8 +306,10 @@ export class PackReader {
   readonly #ids: Uint8Array;
   readonly #hasher = new ObjectHasher();
   readonly #externalBases = new Map<number, string>();
-  /** Contents by entry; delta instructions by `-1 - entry`. */
-  readonly #cache = new ByteCache<number, Uint8Array>(PACK_READER_CACHE_BYTES);
+  readonly #contents = new ObjectArena();
+  /** Instructions of deltas that wait for what they apply to. */
+  readonly #deltas = new ByteCache<number, Uint8Array>(PACK_READER_CACHE_BYTES / 2);
+  #scratch = new Uint8Array(64 * 1024);
   readonly #externalContents = new ByteCache<string, ExternalBase>(
     PACK_READER_CACHE_BYTES / 2,
   );
@@ -321,36 +346,37 @@ export class PackReader {
     };
   }
 
-  /** Full content of an entry already reported by {@link read}. */
+  /**
+   * Full content of an entry already reported by {@link read}. Valid until the
+   * reader restores another one.
+   */
   async content(entry: number): Promise<Uint8Array> {
     const deltas: number[] = [];
     let current = entry;
-    let content: Uint8Array;
-    for (;;) {
-      const cached = this.#cache.get(current);
-      if (cached) {
-        content = cached;
-        break;
-      }
+    let content = this.#contents.get(current);
+    while (!content) {
       const type = this.#types[current];
       if (type !== OBJ_OFS_DELTA && type !== OBJ_REF_DELTA) {
-        content = this.#payload(current);
+        const size = this.#sizes[current];
+        ({ content } = this.#contents.reserve(current, size));
+        this.#spend(size);
+        inflateZlibInto(this.#pack, this.#starts[current], content);
         break;
       }
       deltas.push(current);
       const base = this.#baseEntries[current];
       if (base >= 0) {
         current = base;
+        content = this.#contents.get(current);
         continue;
       }
       const id = this.#externalBases.get(current) as string;
       content = (await this.#requireExternal(id)).content;
-      break;
     }
     while (deltas.length > 0) {
-      content = this.#applyEntry(deltas.pop() as number, content);
+      const delta = deltas.pop() as number;
+      content = this.#restore(delta, content, this.#instructions(delta));
     }
-    this.#cache.set(entry, content, content.byteLength);
     return content;
   }
 
@@ -359,13 +385,12 @@ export class PackReader {
     options: ReadOptions = {},
   ): Promise<void> {
     if (options.externalBase) this.#readExternalBase = options.externalBase;
-    const typeOf = new Array<GitObjectType>(this.count);
-    // Deltas by the entry they apply to, as linked lists of entries.
+    const typeOf = new Array<GitObjectType | undefined>(this.count);
+    // Deltas left for later by the entry they apply to, as linked lists.
     const firstDelta = new Int32Array(this.count).fill(-1);
     const nextDelta = new Int32Array(this.count).fill(-1);
     // Deltas by the id they apply to, until that object turns up.
     const waiting = new Map<string, number[]>();
-    const entryByOffset = new Map<number, number>();
 
     const settle = async (
       entry: number,
@@ -375,30 +400,36 @@ export class PackReader {
     ): Promise<void> => {
       assertObjectSize(type, content.byteLength);
       typeOf[entry] = type;
-      const id = await this.#hasher.id(type, content);
+      // Waiting for what is there already would add up over all objects.
+      const hash = this.#hasher.id(type, content, true);
+      const id = hash instanceof Uint8Array ? hash : await hash;
       this.#ids.set(id, entry * 20);
-      this.#cache.set(entry, content, content.byteLength);
-      await visit({ entry, type, content, id, base });
+      const visited = visit({ entry, type, content, id, base });
+      if (visited) await visited;
+    };
+    const setDepth = (entry: number, depth: number): void => {
+      if (depth > MAX_DELTA_DEPTH) {
+        throw new GitResourceLimitError(
+          `pack: delta chain exceeds the ${MAX_DELTA_DEPTH}-object depth limit`,
+        );
+      }
+      this.#depths[entry] = depth;
     };
 
-    // --- First pass: find every entry, and report those that are not deltas. ---
-    let cursor = 12;
+    // --- First pass: find every entry, and report it if what it applies to is at
+    // hand. Git puts the versions of a file together, so that is nearly always so.
+    let cursor = PACK_HEADER_BYTES;
     for (let entry = 0; entry < this.count; entry++) {
       const start = cursor;
       const header = readObjectHeader(this.#pack, cursor);
       const { typeNum, size } = header;
       cursor = header.next;
-      assertObjectSize(BASE_TYPE_BY_NUMBER[typeNum], size);
+      const type = BASE_TYPE_BY_NUMBER[typeNum];
+      assertObjectSize(type, size);
       if (typeNum === OBJ_OFS_DELTA) {
         const distance = readOffsetVarint(this.#pack, cursor);
         cursor = distance.next;
-        const base = entryByOffset.get(start - distance.value);
-        if (base === undefined) {
-          throw new Error("pack: ofs-delta base offset not found");
-        }
-        this.#baseEntries[entry] = base;
-        nextDelta[entry] = firstDelta[base];
-        firstDelta[base] = entry;
+        this.#baseEntries[entry] = this.#entryAt(start - distance.value, entry);
       } else if (typeNum === OBJ_REF_DELTA) {
         if (cursor + 20 > this.#pack.length) {
           throw new Error("pack: truncated ref-delta base id");
@@ -408,19 +439,19 @@ export class PackReader {
         const others = waiting.get(id);
         if (others) others.push(entry);
         else waiting.set(id, [entry]);
-      } else if (BASE_TYPE_BY_NUMBER[typeNum] === undefined) {
+      } else if (type === undefined) {
         throw new Error(`pack: unknown object type ${typeNum}`);
       }
       this.#types[entry] = typeNum;
       this.#sizes[entry] = size;
       this.#starts[entry] = cursor;
-      entryByOffset.set(start, entry);
 
-      const { output, bytesConsumed } = inflateZlibAt(this.#pack, cursor, size);
-      if (output.length !== size) {
-        throw new Error(
-          `pack: inflated size ${output.length} != header size ${size}`,
-        );
+      const output = type
+        ? this.#contents.reserve(entry, size).content
+        : this.#scratchOf(size);
+      const { length, bytesConsumed } = inflateZlibInto(this.#pack, cursor, output);
+      if (length !== size) {
+        throw new Error(`pack: inflated size ${length} != header size ${size}`);
       }
       this.#spend(size);
       cursor += bytesConsumed;
@@ -430,9 +461,24 @@ export class PackReader {
           `pack: stored object exceeds the ${MAX_GIT_COMPRESSED_OBJECT_BYTES}-byte limit`,
         );
       }
-      const type = BASE_TYPE_BY_NUMBER[typeNum];
-      if (type) await settle(entry, type, output, null);
-      else this.#cache.set(-1 - entry, output, output.byteLength);
+      if (type) {
+        await settle(entry, type, output, null);
+        continue;
+      }
+      const base = this.#baseEntries[entry];
+      const baseType = base >= 0 ? typeOf[base] : undefined;
+      const content = baseType && this.#contents.get(base);
+      if (baseType && content) {
+        setDepth(entry, this.#depths[base] + 1);
+        await settle(
+          entry, baseType, this.#restore(entry, content, output), { entry: base },
+        );
+        continue;
+      }
+      this.#deltas.set(entry, output.slice(), size);
+      if (base < 0) continue;
+      nextDelta[entry] = firstDelta[base];
+      firstDelta[base] = entry;
     }
 
     // A 20-byte SHA-1 trailer follows the last object.
@@ -447,7 +493,7 @@ export class PackReader {
       throw new Error("pack: checksum mismatch");
     }
 
-    // --- Second pass: restore deltas, each chain from its base outwards. ---
+    // --- Second pass: the deltas left over, each chain from its base outwards. ---
     const ready: number[] = [];
     const release = (entry: number): void => {
       for (let delta = firstDelta[entry]; delta >= 0; delta = nextDelta[delta]) {
@@ -465,28 +511,26 @@ export class PackReader {
       while (ready.length > 0) {
         const entry = ready.pop() as number;
         const baseEntry = this.#baseEntries[entry];
-        const depth = baseEntry >= 0 ? this.#depths[baseEntry] + 1 : 1;
-        if (depth > MAX_DELTA_DEPTH) {
-          throw new GitResourceLimitError(
-            `pack: delta chain exceeds the ${MAX_DELTA_DEPTH}-object depth limit`,
-          );
-        }
-        this.#depths[entry] = depth;
+        setDepth(entry, baseEntry >= 0 ? this.#depths[baseEntry] + 1 : 1);
         if (baseEntry >= 0) {
-          const content = this.#applyEntry(entry, await this.content(baseEntry));
-          const type = typeOf[baseEntry];
+          const base = await this.content(baseEntry);
+          const content = this.#restore(entry, base, this.#instructions(entry));
+          const type = typeOf[baseEntry] as GitObjectType;
           await settle(entry, type, content, { entry: baseEntry });
         } else {
           const id = this.#externalBases.get(entry) as string;
           const base = await this.#requireExternal(id);
-          const content = this.#applyEntry(entry, base.content);
+          const content = this.#restore(
+            entry, base.content, this.#instructions(entry),
+          );
           await settle(entry, base.type, content, { id });
         }
         release(entry);
       }
     };
+    const isSettled = Uint8Array.from(typeOf, (type) => (type ? 1 : 0));
     for (let entry = 0; entry < this.count; entry++) {
-      if (BASE_TYPE_BY_NUMBER[this.#types[entry]] === undefined) continue;
+      if (isSettled[entry] === 0) continue;
       release(entry);
       await restoreReady();
     }
@@ -513,6 +557,20 @@ export class PackReader {
     }
   }
 
+  /** The entry before `limit` whose header is at this place in the pack. */
+  #entryAt(offset: number, limit: number): number {
+    let low = 0;
+    let high = limit;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      const start = middle === 0 ? PACK_HEADER_BYTES : this.#ends[middle - 1];
+      if (start === offset) return middle;
+      if (start < offset) low = middle + 1;
+      else high = middle;
+    }
+    throw new Error("pack: ofs-delta base offset not found");
+  }
+
   #spend(bytes: number): void {
     this.#restoredBytes += bytes;
     if (this.#restoredBytes > MAX_PACK_RESTORED_BYTES) {
@@ -522,22 +580,34 @@ export class PackReader {
     }
   }
 
-  #payload(entry: number): Uint8Array {
-    const size = this.#sizes[entry];
-    this.#spend(size);
-    return inflateZlibAt(this.#pack, this.#starts[entry], size).output;
+  /** Memory for the instructions of one delta, until the next call. */
+  #scratchOf(size: number): Uint8Array {
+    if (size > PACK_READER_CACHE_BYTES / 4) return new Uint8Array(size);
+    if (size > this.#scratch.length) this.#scratch = new Uint8Array(size * 2);
+    return this.#scratch.subarray(0, size);
   }
 
-  #applyEntry(entry: number, base: Uint8Array): Uint8Array {
-    const delta = this.#cache.get(-1 - entry) ?? this.#payload(entry);
+  #instructions(entry: number): Uint8Array {
+    const known = this.#deltas.get(entry);
+    if (known) return known;
+    const delta = this.#scratchOf(this.#sizes[entry]);
+    this.#spend(delta.length);
+    inflateZlibInto(this.#pack, this.#starts[entry], delta);
+    return delta;
+  }
+
+  /** Apply `delta`, which makes `entry` of `base`. */
+  #restore(entry: number, base: Uint8Array, delta: Uint8Array): Uint8Array {
     const room =
       MAX_PACK_WORKING_BYTES - this.#pack.byteLength - base.byteLength;
-    const content = applyDelta(
-      base,
+    const { targetSize, start } = readDeltaHeader(
       delta,
+      base.length,
       Math.max(0, Math.min(MAX_GIT_OBJECT_BYTES, room)),
     );
-    this.#spend(content.byteLength);
+    this.#spend(targetSize);
+    const { content, kept } = this.#contents.reserve(entry, targetSize, base);
+    runDelta(kept as Uint8Array, delta, start, content);
     return content;
   }
 
@@ -581,7 +651,7 @@ export async function readPack(
   const objects: UnpackedObject[] = [];
   await new PackReader(pack).read(
     ({ entry, type, content, id }) => {
-      objects[entry] = { type, content, sha: bytesToHex(id) };
+      objects[entry] = { type, content: content.slice(), sha: bytesToHex(id) };
     },
     {
       externalBase: async (id) => {

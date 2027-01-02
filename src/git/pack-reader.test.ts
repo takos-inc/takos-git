@@ -40,7 +40,7 @@ function appendDelta(baseSize: number, text: string): Uint8Array {
 }
 
 async function deltaEntry(baseId: string, delta: Uint8Array): Promise<Uint8Array> {
-  return concatBytes(packDeltaHeader(delta.length, baseId), await deflate(delta));
+  return concatBytes(packDeltaHeader(delta.length, hexToBytes(baseId)), await deflate(delta));
 }
 
 async function readAll(pack: Uint8Array): Promise<string[]> {
@@ -95,7 +95,7 @@ describe("PackReader", () => {
     );
     const asked: string[] = [];
     const found: RestoredObject[] = [];
-    await new PackReader(pack).read((object) => void found.push(object), {
+    await new PackReader(pack).read((object) => void found.push({ ...object, content: object.content.slice() }), {
       orderBases: async (ids) => ids.sort().reverse(),
       externalBase: async (id) => {
         asked.push(id);
@@ -110,6 +110,64 @@ describe("PackReader", () => {
       expect(new TextDecoder().decode(content)).toBe(`${["one", "two", "three"][n]}-${entry}`);
     }
     await expect(readAll(pack)).rejects.toThrow("could not be resolved");
+  });
+
+  test("finds what each delta applies to, in whatever order they come", async () => {
+    let seed = 11;
+    const random = (below: number): number =>
+      ((seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) >>> 4) % below;
+    // 60 files with 1 to 9 versions that do not fit in the cache together.
+    type Version = { entry: number; id: string; content: Uint8Array; at: number };
+    const files: Version[][] = Array.from({ length: 60 }, () => []);
+    const entries: Uint8Array[] = [];
+    const expected: Version[] = [];
+    let at = 12;
+    for (let entry = 0; entry < 300; entry++) {
+      const versions = files[random(files.length)];
+      const base = versions[random(versions.length)];
+      let content: Uint8Array;
+      let encoded: Uint8Array;
+      if (!base) {
+        content = new Uint8Array(1 + random(300_000)).fill(entry);
+        encoded = await encodePackEntry("blob", content);
+      } else {
+        const text = `version ${entry}`;
+        content = concatBytes(base.content, new TextEncoder().encode(text));
+        const delta = appendDelta(base.content.length, text);
+        const distance: number[] = [(at - base.at) & 127];
+        for (let rest = (at - base.at) >> 7; rest > 0; rest >>= 7) {
+          distance.unshift((--rest & 127) | 128);
+        }
+        encoded = random(3) === 0
+          ? await deltaEntry(base.id, delta)
+          : concatBytes(
+              encodePackObjectHeader(PACK_OBJ.OFS_DELTA, delta.length),
+              new Uint8Array(distance), await deflate(delta),
+            );
+      }
+      const version = { entry, id: await hashObject("blob", content), content, at };
+      versions.push(version);
+      expected.push(version);
+      entries.push(encoded);
+      at += encoded.length;
+    }
+    expect(expected.reduce((sum, { content }) => sum + content.length, 0))
+      .toBeGreaterThan(30 * MiB);
+
+    const reader = new PackReader(await packOf(...entries));
+    const order: number[] = [];
+    await reader.read(({ entry, id, content, base }) => {
+      order.push(entry);
+      expect(bytesToHex(id)).toBe(expected[entry].id);
+      expect(Buffer.compare(content, expected[entry].content)).toBe(0);
+      if (base) expect("entry" in base && order.includes(base.entry)).toBe(true);
+    });
+    expect([...order].sort((a, b) => a - b)).toEqual(expected.map(({ entry }) => entry));
+    // Some had to wait for a file that was no longer at hand.
+    expect(order).not.toEqual(expected.map(({ entry }) => entry));
+    for (const entry of [299, 0, 150, 299]) {
+      expect(Buffer.compare(await reader.content(entry), expected[entry].content)).toBe(0);
+    }
   });
 
   test("limits the work that a small pack can cause", async () => {
@@ -144,6 +202,21 @@ describe("PackReader", () => {
     const stream = await deflate(content);
     const header = encodePackObjectHeader(PACK_OBJ.BLOB, content.length);
     expect(await readAll(await packOf(concatBytes(header, stream)))).toHaveLength(1);
+
+    // Shorter or longer than announced, whole or as a delta.
+    const id = await hashObject("blob", content);
+    const delta = appendDelta(content.length, "!");
+    for (const difference of [1, -1]) {
+      const whole = concatBytes(
+        encodePackObjectHeader(PACK_OBJ.BLOB, content.length + difference), stream,
+      );
+      await expect(readAll(await packOf(whole))).rejects.toThrow("inflate");
+      const part = concatBytes(
+        packDeltaHeader(delta.length + difference, hexToBytes(id)), await deflate(delta),
+      );
+      await expect(readAll(await packOf(concatBytes(header, stream), part)))
+        .rejects.toThrow("inflate");
+    }
 
     const damaged = stream.slice();
     damaged[damaged.length - 1] ^= 1;

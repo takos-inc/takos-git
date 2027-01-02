@@ -53,10 +53,13 @@ export async function encodePackEntry(
  * Head of an entry stored as a delta. It names its base by id, never by
  * distance, so the entry keeps its meaning wherever it is copied.
  */
-export function packDeltaHeader(deltaBytes: number, baseId: string): Uint8Array {
+export function packDeltaHeader(
+  deltaBytes: number,
+  baseId: Uint8Array,
+): Uint8Array {
   return concatBytes(
     encodePackObjectHeader(PACK_OBJ.REF_DELTA, deltaBytes),
-    hexToBytes(baseId),
+    baseId,
   );
 }
 

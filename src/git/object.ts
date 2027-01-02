@@ -120,33 +120,67 @@ export async function hashObject(
 
 /** Above this, a second copy of the object costs more than slower hashing. */
 const LARGE_OBJECT_BYTES = 4 * 1024 * 1024;
-/** Up to this, an asynchronous call costs more than the hash. */
-const SMALL_OBJECT_BYTES = 4 * 1024;
+/** Up to this, calling the runtime costs more than hashing here. */
+const SMALL_OBJECT_BYTES = 1024;
+/** Free bytes before the content of an object, for what its id covers as well. */
+export const OBJECT_HEADER_ROOM = 32;
+
+/** Put the header of a loose object in front of `end`. Returns where it starts. */
+function putObjectHeader(
+  target: Uint8Array,
+  end: number,
+  type: GitObjectType,
+  size: number,
+): number {
+  target[--end] = 0;
+  do {
+    target[--end] = 0x30 + (size % 10);
+    size = Math.floor(size / 10);
+  } while (size > 0);
+  target[--end] = 0x20;
+  for (let i = type.length - 1; i >= 0; i--) target[--end] = type.charCodeAt(i);
+  return end;
+}
 
 /**
  * Object ids for thousands of objects, one after the other. Web Crypto needs the
- * header and the content in one piece, so this keeps one buffer for that.
+ * header and the content in one piece. Content that was made with
+ * `OBJECT_HEADER_ROOM` has it that way; the rest is copied into one buffer.
  */
 export class ObjectHasher {
   #buffer: Uint8Array<ArrayBuffer> = new Uint8Array(64 * 1024);
+  readonly #header = new Uint8Array(OBJECT_HEADER_ROOM);
+  readonly #sha1 = new Sha1();
 
-  async id(type: GitObjectType, content: Uint8Array): Promise<Uint8Array> {
-    const header = TEXT_ENCODER.encode(`${type} ${content.length}\0`);
-    if (
-      content.length <= SMALL_OBJECT_BYTES ||
-      content.length > LARGE_OBJECT_BYTES
-    ) {
-      return new Sha1().update(header).update(content).digest();
+  /** `hasRoom` says that the bytes before `content` in its buffer are free. */
+  id(
+    type: GitObjectType,
+    content: Uint8Array,
+    hasRoom = false,
+  ): Uint8Array | Promise<Uint8Array> {
+    const size = content.length;
+    if (size <= SMALL_OBJECT_BYTES || (!hasRoom && size > LARGE_OBJECT_BYTES)) {
+      const header = this.#header;
+      const start = putObjectHeader(header, header.length, type, size);
+      return this.#sha1.reset().update(header.subarray(start)).update(content).digest();
     }
-    const length = header.length + content.length;
-    if (length > this.#buffer.length) this.#buffer = new Uint8Array(length * 2);
-    this.#buffer.set(header);
-    this.#buffer.set(content, header.length);
-    const hash = await crypto.subtle.digest(
-      "SHA-1",
-      this.#buffer.subarray(0, length),
-    );
-    return new Uint8Array(hash);
+    const length = OBJECT_HEADER_ROOM + size;
+    let object: Uint8Array<ArrayBuffer>;
+    if (hasRoom) {
+      object = new Uint8Array(
+        content.buffer as ArrayBuffer,
+        content.byteOffset - OBJECT_HEADER_ROOM,
+        length,
+      );
+    } else {
+      if (length > this.#buffer.length) this.#buffer = new Uint8Array(length * 2);
+      object = this.#buffer;
+      object.set(content, OBJECT_HEADER_ROOM);
+    }
+    const start = putObjectHeader(object, OBJECT_HEADER_ROOM, type, size);
+    return crypto.subtle
+      .digest("SHA-1", object.subarray(start, length))
+      .then((hash) => new Uint8Array(hash));
   }
 }
 
@@ -310,10 +344,10 @@ export function parseTree(content: Uint8Array): ParsedTree {
 const DOT_GIT_END = new Set([0x20, 0x2e, 0x3a]); // space, dot, colon
 
 /**
- * Report the entries of a tree that is certainly canonical, without decoding any
- * text: a push reads every tree of its history. `visit` gets the place of each
- * object id, submodules left out. Returns false for everything that needs a
- * closer look, which `parseTree` then takes; it may have reported entries.
+ * Report the entries of a canonical tree without decoding its text: a push reads
+ * every tree of its history. `visit` gets the place of each object id, submodules
+ * left out. Returns false for a tree that `parseTree` finds a problem in, and for
+ * a few others; it may have reported entries by then.
  */
 export function scanCanonicalTree(
   content: Uint8Array,
@@ -322,31 +356,37 @@ export function scanCanonicalTree(
   let previousStart = 0;
   let previousEnd = 0;
   let previousDirectory = false;
+  // Lengths of file names that the previous name begins with, shortest first. In
+  // `a`, `a-b`, `a/` the last entry repeats the first one.
+  const files: number[] = [];
   let offset = 0;
   while (offset < content.length) {
-    // Modes: 40000, 100644, 100755, 120000 and 160000.
     let mode = 0;
     while (content[offset] !== 0x20) {
       const digit = content[offset++] - 0x30;
-      if (!(digit >= 0 && digit <= 7) || (mode === 0 && digit === 0)) return false;
+      if (!(digit >= 0 && digit <= 7)) return false;
       mode = mode * 8 + digit;
       if (mode > 0o160000) return false;
     }
     const directory = mode === 0o40000;
     if (
-      !directory && mode !== 0o100644 && mode !== 0o100755 &&
-      mode !== 0o120000 && mode !== 0o160000
+      !directory && mode >> 9 !== 0o100 && mode !== 0o120000 && mode !== 0o160000
     ) return false;
 
     const start = offset + 1;
     let end = start;
+    let unusual = false;
     for (; content[end] !== 0; end++) {
       const byte = content[end];
-      // Past the end; or `/`, `\`, `~`, or a byte that is not ASCII.
+      if (byte === undefined || byte === 0x2f) return false; // the end, or `/`
+      // `\`, `git~1`, or the first byte of a character that some systems ignore.
       if (
-        byte === undefined || byte === 0x2f || byte === 0x5c || byte === 0x7e ||
-        byte >= 0x80
-      ) return false;
+        byte === 0x5c || (byte === 0x7e && content[end + 1] === 0x31) ||
+        byte === 0xe2 || byte === 0xef
+      ) unusual = true;
+    }
+    if (unusual && nameProblem(NAME_DECODER.decode(content.subarray(start, end)))) {
+      return false;
     }
     const length = end - start;
     if (length === 0 || end + 21 > content.length) return false;
@@ -367,12 +407,14 @@ export function scanCanonicalTree(
         i < length && i < previousLength &&
         content[start + i] === content[previousStart + i]
       ) i += 1;
-      // A file and a directory of one name can stand apart, but only with names
-      // in between that begin the same.
-      if (i === length) return false;
+      // A directory counts as if its name ended with a slash.
       const before =
         i < previousLength ? content[previousStart + i] : previousDirectory ? 0x2f : 0;
-      if (before >= content[start + i]) return false;
+      const here = i < length ? content[start + i] : directory ? 0x2f : 0;
+      if (before >= here) return false;
+      while (files.length > 0 && files[files.length - 1] > i) files.pop();
+      if (i === previousLength && !previousDirectory) files.push(i);
+      if (i === length && files[files.length - 1] === length) return false;
     }
     previousStart = start;
     previousEnd = end;
