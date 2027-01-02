@@ -14,9 +14,13 @@
 - Forks, upstream sync and the web pages for history, blame and comparisons read
   the bucket far less often for the same reason.
 - Limits: 48 MiB and 100,000 objects in one push, 100,000 objects in all branches
-  and tags of a repository, 32 MiB for one file. Push a larger history in several
-  steps. A repository also stops taking new objects at 200,000, which counts what
-  force pushes and deleted branches left behind.
+  and tags of a repository, 32 MiB for one file. A repository also stops taking new
+  objects at 200,000, which counts what force pushes and deleted branches left
+  behind.
+- A push that is too large, or that would take the Worker too long, is refused
+  before it stores anything. Git shows why, and a command that pushes the older half
+  of the history first. See "Pushing a large history" in
+  `docs/collaborative-hosting.md`.
 - Updating: install the new version; there is nothing to configure or to migrate.
   Repositories stay readable as they are, and each push to one moves a part of it
   into packs.

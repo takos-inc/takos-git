@@ -8,15 +8,18 @@ import { join } from "node:path";
 import { copyReachable } from "./git/copy-objects.ts";
 import type { GitObjectType } from "./git/git-objects.ts";
 import {
+  deflate,
   getCommitData,
   getObject,
   objectExists,
   putCommit,
   putObject,
 } from "./git/object-store.ts";
-import { hashObject } from "./git/object.ts";
+import { encodeCommitContent, hashObject } from "./git/object.ts";
+import { encodePackEntry, packDeltaHeader, packHeader } from "./git/pack.ts";
 import { createRepo, deleteRepo, readRepoRefs, writeRepoRefs } from "./git/refs-store.ts";
 import { repositoryObjectStore } from "./git/repo-object-store.ts";
+import { concatBytes, hexToBytes, sha1 } from "./git/sha1.ts";
 import type { ObjectStorePutOptions } from "./git/types.ts";
 import {
   handleInfoRefs,
@@ -330,48 +333,53 @@ async function reachableIds(directory: string, tip: string): Promise<string[]> {
 
 // -----------------------------------------------------------------------------------
 
-describe("bucket calls through the Worker", () => {
-  const worker = createGitWorker(async (_input, init) => {
-    const write = new Headers(init?.headers).get("authorization")?.includes("write");
-    return Response.json({
-      token_use: "interface_oauth",
-      sub: "principal_git",
-      aud: "https://git.example/git",
-      scope: `source.git.smart_http.${write ? "write" : "read"}`,
-      takosumi: {
-        workspace_id: "workspace",
-        capsule_id: "capsule",
-        interface_id: "interface",
-        interface_binding_id: "binding",
-        interface_resolved_revision: 1,
-      },
-    });
+const worker = createGitWorker(async (_input, init) => {
+  const write = new Headers(init?.headers).get("authorization")?.includes("write");
+  return Response.json({
+    token_use: "interface_oauth",
+    sub: "principal_git",
+    aud: "https://git.example/git",
+    scope: `source.git.smart_http.${write ? "write" : "read"}`,
+    takosumi: {
+      workspace_id: "workspace",
+      capsule_id: "capsule",
+      interface_id: "interface",
+      interface_binding_id: "binding",
+      interface_resolved_revision: 1,
+    },
   });
+});
+const read = { token: "taksrv_packs_read" };
+const write = { token: "taksrv_packs_write" };
 
+/** The whole Worker, with its authentication. */
+function serveWorker(bucket: MemoryBucket): string {
+  const env = {
+    BUCKET: bucket,
+    APP_URL: "https://git.example",
+    OIDC_ISSUER_URL: "https://accounts.example",
+    APP_WORKSPACE_ID: "workspace",
+    APP_CAPSULE_ID: "capsule",
+  } as Env;
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    idleTimeout: 120,
+    fetch(request) {
+      const { pathname, search } = new URL(request.url);
+      return worker.fetch(
+        new Request(`https://git.example${pathname}${search}`, request), env,
+      );
+    },
+  });
+  servers.push(server);
+  return `http://127.0.0.1:${server.port}/git/${REPO}.git`;
+}
+
+describe("bucket calls through the Worker", () => {
   async function measured(commits: number) {
     const bucket = await newBucket();
-    const env = {
-      BUCKET: bucket,
-      APP_URL: "https://git.example",
-      OIDC_ISSUER_URL: "https://accounts.example",
-      APP_WORKSPACE_ID: "workspace",
-      APP_CAPSULE_ID: "capsule",
-    } as Env;
-    const server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      idleTimeout: 120,
-      fetch(request) {
-        const { pathname, search } = new URL(request.url);
-        return worker.fetch(
-          new Request(`https://git.example${pathname}${search}`, request), env,
-        );
-      },
-    });
-    servers.push(server);
-    const url = `http://127.0.0.1:${server.port}/git/${REPO}.git`;
-    const read = { token: "taksrv_packs_read" };
-    const write = { token: "taksrv_packs_write" };
+    const url = serveWorker(bucket);
     const calls = async (run: () => Promise<unknown>): Promise<number> => {
       bucket.calls = 0;
       await run();
@@ -409,6 +417,102 @@ describe("bucket calls through the Worker", () => {
     expect(short.objects).toBeLessThan(500);
     expect({ ...long, objects: 0 }).toEqual({ ...short, objects: 0 });
   });
+});
+
+describe("a push that is too large for one request", () => {
+  /** The reason that Git shows, and the command in it. */
+  const command = (stderr: string): string[] => {
+    const found = /! \[remote rejected\] .* \((.*); push the older half first: git (push <remote> \S+), then push again\)/
+      .exec(stderr);
+    if (!found) throw new Error(stderr);
+    return [found[1], ...found[2].split(" ")];
+  };
+
+  test("names a command that pushes a part of it", async () => {
+    const bucket = await newBucket();
+    const url = serveWorker(bucket);
+    const source = newDirectory();
+    const cwd = { cwd: source };
+    await git(["init", "-q", "-b", "main", source]);
+    await git(["config", "core.compression", "0"], cwd);
+    const commits: string[] = [];
+    for (const name of ["a", "b", "c", "d"]) {
+      // Bytes that cannot be compressed; 54 MiB with the fourth commit.
+      for (let i = 0; i < 3; i++) {
+        writeFileSync(join(source, `${name}${i}.bin`), randomBytes(4.5 * 1024 * 1024));
+      }
+      await git(["add", "."], cwd);
+      await git(["commit", "-q", "-m", name], cwd);
+      commits.push(await git(["rev-parse", "HEAD"], cwd));
+    }
+    bucket.before = (call) => {
+      if (call === "put") throw new Error("nothing may be written");
+    };
+    const refused = await tryGit(["push", url, "main"], { ...cwd, ...write });
+    expect(refused.exitCode).toBe(1);
+    expect(command(refused.stderr)).toEqual([
+      "this push is larger than 48 MiB",
+      "push", "<remote>", `${commits[1].slice(0, 12)}:refs/heads/main`,
+    ]);
+    bucket.before = () => {};
+    await git(["push", "-q", url, `${commits[1].slice(0, 12)}:refs/heads/main`], {
+      ...cwd, ...write,
+    });
+    await git(["push", "-q", url, "main"], { ...cwd, ...write });
+    const copy = newDirectory();
+    await git(["clone", "-q", url, copy], read);
+    await expectSound(copy, commits[3]);
+  }, 60_000);
+
+  test("is refused before it has taken too long", async () => {
+    const who = { name: "T", email: "t@example", timestamp: 1_700_000_000, tzOffset: "+0000" };
+    // A file of 4 MiB, and many times the same small delta that makes another of it.
+    const file = new Uint8Array(4 * 1024 * 1024);
+    const size = [0x80, 0x80, 0x80, 0x02];
+    const copies = Array.from({ length: 64 }, (_, i) => [0x84, i]); // 64 KiB each
+    const instructions = Uint8Array.from([...size, ...size, ...copies.flat()]);
+    const entry = concatBytes(
+      packDeltaHeader(instructions.length, hexToBytes(await hashObject("blob", file))),
+      await deflate(instructions),
+    );
+    for (const { count, objects, reason } of [
+      { count: 4, objects: 905, reason: "this push is too much work for one request" },
+      { count: 1, objects: 100_001, reason: "pack: object count exceeds the 100000-entry limit" },
+    ]) {
+      const commits: string[] = [];
+      const entries: Uint8Array[] = [];
+      for (let i = 0; i < count; i++) {
+        const content = encodeCommitContent({
+          tree: "1".repeat(40), parents: commits.slice(-1),
+          author: who, committer: who, message: String(i),
+        });
+        commits.push(await hashObject("commit", content));
+        entries.unshift(await encodePackEntry("commit", content));
+      }
+      entries.push(await encodePackEntry("blob", file), ...Array(900).fill(entry));
+      const pack = concatBytes(packHeader(objects), ...entries);
+      const line = `${"0".repeat(40)} ${commits.at(-1)} refs/heads/main\0 report-status`;
+      const body = concatBytes(
+        new TextEncoder().encode(`${pktLine(line)}0000`),
+        pack, hexToBytes(await sha1(pack)),
+      );
+      expect(body.length).toBeLessThan(1024 * 1024);
+
+      const bucket = await newBucket();
+      bucket.before = (call) => {
+        if (call === "put") throw new Error("nothing may be written");
+      };
+      const answer = await (await handleReceivePack(bucket, REPO, body)).text();
+      expect(answer).toContain(
+        `ng refs/heads/main ${reason}; ` +
+          (count === 1
+            ? "push fewer commits, or fewer files in one commit, at a time\n"
+            : `push the older half first: git push <remote> ${commits[1].slice(0, 12)}` +
+              ":refs/heads/main, then push again\n"),
+      );
+      expect((await readRepoRefs(bucket, REPO))?.refs).toEqual([]);
+    }
+  }, 60_000);
 });
 
 describe("with the real Git client", () => {
@@ -572,7 +676,7 @@ describe("with the real Git client", () => {
       expect(await hashObject("blob", object!.content)).toBe(line.slice(12, 52));
     }
     await expectSound(await clone(url), head);
-  });
+  }, 60_000);
 
   test("a clone over the size that is collected first is streamed", async () => {
     const bucket = await newBucket();

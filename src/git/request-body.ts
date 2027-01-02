@@ -1,5 +1,5 @@
 /**
- * Reads a Git request body under a hard byte limit.
+ * Reads Git request bodies under a hard byte limit.
  *
  * The Git client gzips fetch negotiations over 1 KiB, and neither the Worker
  * runtime nor the edge decodes a request body, so this does. The limit counts
@@ -8,12 +8,59 @@
 
 import { concatBytes } from "./sha1.ts";
 
+/** Room for a push whose length is not known. Most fit; for others it is moved once. */
+const USUAL_PUSH_BYTES = 8 * 1024 * 1024;
+
+/** ES2024, newer than the library that this project compiles against. */
+interface TransferableBuffer extends ArrayBuffer {
+  transfer(byteLength: number): ArrayBuffer;
+}
+
 export type GitRequestBody =
   | { readonly ok: true; readonly bytes: Uint8Array }
   | {
       readonly ok: false;
       readonly reason: "too_large" | "unsupported_encoding" | "malformed";
+      /** Of a push that is too large. */
+      readonly beginning?: Uint8Array;
     };
+
+/**
+ * Reads a push. Of one that is too long this returns the beginning and throws the
+ * rest away: a Git client looks at the answer only after it has sent everything.
+ */
+export async function readPushBody(
+  request: Request,
+  maxBytes: number,
+): Promise<GitRequestBody> {
+  const declared = Number(request.headers.get("content-length") ?? "NaN");
+  const isPlain = !request.headers.has("content-encoding");
+  // Git tells the length of small pushes. They need not be put together.
+  if (declared <= maxBytes || !isPlain || !request.body) {
+    return readGitRequestBody(request, maxBytes, { allowGzip: false });
+  }
+  let bytes = new Uint8Array(Math.min(maxBytes, USUAL_PUSH_BYTES));
+  let length = 0;
+  let isTooLong = false;
+  const reader = request.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const end = length + value.byteLength;
+    if (end > maxBytes) isTooLong = true;
+    if (isTooLong) continue;
+    if (end > bytes.byteLength) {
+      const buffer = bytes.buffer as TransferableBuffer;
+      bytes = new Uint8Array(buffer.transfer(maxBytes)); // Frees the old one.
+    }
+    bytes.set(value, length);
+    length = end;
+  }
+  const received = bytes.subarray(0, length);
+  return isTooLong
+    ? { ok: false, reason: "too_large", beginning: received }
+    : { ok: true, bytes: received };
+}
 
 export async function readGitRequestBody(
   request: Request,

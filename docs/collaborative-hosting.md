@@ -61,12 +61,34 @@ Limits, from `src/git/limits.ts`:
 
 | What | Limit |
 | --- | --- |
-| One push | 48 MiB and 100,000 objects, 2 GiB without compression |
+| One push | 48 MiB, 100,000 objects, and a limit for the work it causes; see below |
 | One object | 32 MiB; a push with such a file has to be smaller, 88 MiB for the pack, the file and its older version together |
 | Objects that branches and tags of one repository reach | 100,000 |
 | Objects in the index, with what force pushes and deleted branches left | 200,000 |
 
 Unreachable objects are not removed. `git clone --depth` from Takos Git is not supported.
+
+### Pushing a large history
+
+A Worker host may stop a request that uses too much processor time; Takoserver does so after ten seconds. A Worker cannot measure its own time, so a push is estimated from what its pack contains, while it is read, and refused before the host would stop it (`PUSH_COST` and `MAX_PUSH_COST` in `src/git/limits.ts`). Most of the work is decompressing the pack and hashing every object at full size, so many versions of large files count for more than the size of the pack tells. For comparison, a history of 46,000 objects in 32 MiB is at 40% of the limit, and one of 69,000 objects in 47 MiB at 75%.
+
+A push over one of these limits stores nothing and moves no ref. Git shows the reason and a command that pushes the older half of the new commits:
+
+```text
+ ! [remote rejected] main -> main (this push is larger than 48 MiB; push the older half first: git push <remote> f4c43610e432:refs/heads/main, then push again)
+```
+
+Run that command with the name of the remote, then repeat the first push. If either is refused as well, the answer names a smaller part. To go in steps of 500 commits from the start, also after an interruption:
+
+```sh
+for commit in $(git rev-list --first-parent --reverse main --not --remotes=origin |
+  awk 'NR % 500 == 0'); do
+  git push origin "$commit:refs/heads/main" || break
+done
+git push origin main
+```
+
+One commit cannot be divided. Commit the files of a very large import in several groups. A proxy in front of the Worker may have a limit for requests of its own and answer a larger push with HTTP 413.
 
 ### Going back to v0.7.0
 

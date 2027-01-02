@@ -175,10 +175,10 @@ describe("PackReader", () => {
     const id = await hashObject("blob", content);
     const entry = await encodePackEntry("blob", content);
     const delta = await deltaEntry(id, appendDelta(content.length, ""));
-    const pack = await packOf(entry, ...Array.from({ length: 520 }, () => delta));
+    const pack = await packOf(entry, ...Array.from({ length: 900 }, () => delta));
     expect(pack.length).toBeLessThan(MiB);
-    await expect(readAll(pack)).rejects.toThrow("restored objects exceed");
-  });
+    await expect(readAll(pack)).rejects.toThrow("too much work for one request");
+  }, 60_000);
 
   test("refuses a delta that does not fit in memory next to the pack", async () => {
     const noise = new Uint8Array(25 * MiB);

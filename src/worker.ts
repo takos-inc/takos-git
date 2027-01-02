@@ -24,11 +24,12 @@ import {
   handleInfoRefs,
   handleReceivePack,
   handleUploadPack,
+  refuseLongPush,
   type AppliedRefUpdate,
   type GitService,
 } from "./smart-http.ts";
 import { isValidRepoName, repoExists } from "./git/refs-store.ts";
-import { readGitRequestBody } from "./git/request-body.ts";
+import { readGitRequestBody, readPushBody } from "./git/request-body.ts";
 import {
   MAX_RECEIVE_PACK_REQUEST_BYTES,
   MAX_UPLOAD_PACK_REQUEST_BYTES,
@@ -828,15 +829,15 @@ async function dispatchRequest(
   if (route.suffix === "/info/refs") {
     return handleInfoRefs(env.BUCKET, route.repo, service);
   }
-  const maxRequestBytes =
-    service === "git-receive-pack"
-      ? MAX_RECEIVE_PACK_REQUEST_BYTES
-      : MAX_UPLOAD_PACK_REQUEST_BYTES;
   // Only fetch negotiations arrive gzipped; the Git client streams packs as is.
-  const read = await readGitRequestBody(request, maxRequestBytes, {
-    allowGzip: service === "git-upload-pack",
-  });
+  const read =
+    service === "git-receive-pack"
+      ? await readPushBody(request, MAX_RECEIVE_PACK_REQUEST_BYTES)
+      : await readGitRequestBody(request, MAX_UPLOAD_PACK_REQUEST_BYTES, {
+          allowGzip: true,
+        });
   if (!read.ok) {
+    if (read.beginning) return refuseLongPush(read.beginning);
     const prefix =
       service === "git-receive-pack" ? "receive_pack" : "upload_pack";
     if (read.reason === "too_large") {

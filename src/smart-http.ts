@@ -14,6 +14,7 @@ import { packToSend } from "./git/send-pack.ts";
 import { storePush } from "./git/store-push.ts";
 import { parsePktLines, PKT_FLUSH, pktLineString } from "./git/pack-common.ts";
 import { concatBytes } from "./git/sha1.ts";
+import { findOlderHalf } from "./git/older-half.ts";
 import {
   isValidRefName,
   readRepoRefs,
@@ -24,8 +25,10 @@ import {
 import { repositoryObjectStore } from "./git/repo-object-store.ts";
 import {
   GitResourceLimitError,
+  MAX_PACK_BYTES,
   MAX_RECEIVE_PACK_REQUEST_BYTES,
   MAX_UPLOAD_PACK_REQUEST_BYTES,
+  PushTooLargeError,
 } from "./git/limits.ts";
 
 const ZERO_OID = "0".repeat(40);
@@ -387,7 +390,7 @@ function receiveResponse(
   commands: readonly RefCommand[],
   failure?: string,
 ): Response {
-  const safeFailure = failure?.replace(/[\0\r\n]/g, " ").slice(0, 160);
+  const safeFailure = failure?.replace(/[\0\r\n]/g, " ").slice(0, 500);
   const parts: Uint8Array[] = [pktLineString("unpack ok\n")];
   for (const command of commands) {
     parts.push(
@@ -406,6 +409,42 @@ function receiveResponse(
       "cache-control": "no-cache",
     },
   });
+}
+
+/**
+ * Refuse a push that is too large in a way that gets the person further: with the
+ * command that pushes the older half of it. Git shows one line for each ref.
+ */
+async function refuseLargePush(
+  { commands, pack }: Pick<ReceiveRequest, "commands" | "pack">,
+  reason: string,
+): Promise<Response> {
+  const branches = commands.filter(
+    ({ name, newSha }) => name.startsWith("refs/heads/") && newSha !== ZERO_OID,
+  );
+  const half = await findOlderHalf(pack, branches.map(({ newSha }) => newSha));
+  const branch = branches.find(({ newSha }) => newSha === half?.tip);
+  return receiveResponse(
+    commands,
+    half && branch
+      ? `${reason}; push the older half first: git push <remote> ` +
+          `${half.commit.slice(0, 12)}:${branch.name}, then push again`
+      : `${reason}; push fewer commits, or fewer files in one commit, at a time`,
+  );
+}
+
+/** Answer a push that was longer than the limit, of which this is the beginning. */
+export async function refuseLongPush(beginning: Uint8Array): Promise<Response> {
+  try {
+    return await refuseLargePush(
+      parseReceiveRequest(beginning),
+      `this push is larger than ${MAX_PACK_BYTES / 1024 / 1024} MiB`,
+    );
+  } catch (error) {
+    return unpackFailure(
+      error instanceof Error ? error.message : "invalid request",
+    );
+  }
 }
 
 function unpackFailure(message: string): Response {
@@ -492,9 +531,7 @@ export async function handleReceivePack(
   hooks?: ReceivePackHooks,
 ): Promise<Response> {
   if (requestBody.byteLength > MAX_RECEIVE_PACK_REQUEST_BYTES) {
-    return unpackFailure(
-      `receive-pack request exceeds the ${MAX_RECEIVE_PACK_REQUEST_BYTES}-byte limit`,
-    );
+    return refuseLongPush(requestBody);
   }
   const objectStore = repositoryObjectStore(bucket, repo);
   let receive: ReceiveRequest;
@@ -577,6 +614,9 @@ export async function handleReceivePack(
       });
     }
   } catch (error) {
+    if (error instanceof PushTooLargeError) {
+      return refuseLargePush(receive, error.message);
+    }
     return receiveResponse(
       receive.commands,
       error instanceof Error ? error.message : "pack rejected",

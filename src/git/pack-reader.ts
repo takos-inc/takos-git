@@ -23,10 +23,12 @@ import {
   MAX_GIT_OBJECT_BYTES,
   MAX_PACK_BYTES,
   MAX_PACK_OBJECTS,
-  MAX_PACK_RESTORED_BYTES,
   MAX_PACK_WORKING_BYTES,
+  MAX_PUSH_COST,
   MAX_TAG_OBJECT_BYTES,
   PACK_READER_CACHE_BYTES,
+  PUSH_COST,
+  PushTooLargeError,
 } from "./limits.ts";
 import { bytesToHex, sha1 } from "./sha1.ts";
 
@@ -104,7 +106,7 @@ export function readObjectHeader(
  * continuation convention. Returns the positive distance to subtract from the
  * delta object's start offset.
  */
-function readOffsetVarint(
+export function readOffsetVarint(
   pack: Uint8Array,
   offset: number,
 ): { value: number; next: number } {
@@ -291,7 +293,7 @@ export interface ReadOptions {
  *
  * Every object is restored, hashed and reported once. Only a bounded number of
  * bytes stays at hand to apply the next deltas to; what was dropped is restored
- * again when needed, and all restoring counts towards one limit.
+ * again when needed. All of this counts towards one limit for processor time.
  */
 export class PackReader {
   readonly count: number;
@@ -313,21 +315,24 @@ export class PackReader {
   readonly #externalContents = new ByteCache<string, ExternalBase>(
     PACK_READER_CACHE_BYTES / 2,
   );
-  #restoredBytes = 0;
+  #cost: number = PUSH_COST.request;
   #readExternalBase: ExternalBaseReader = async () => null;
 
   constructor(pack: Uint8Array) {
     if (pack.byteLength > MAX_PACK_BYTES) {
-      throw new GitResourceLimitError(
-        `pack: input exceeds the ${MAX_PACK_BYTES}-byte limit`,
+      throw new PushTooLargeError(
+        `this push is larger than ${MAX_PACK_BYTES / 1024 / 1024} MiB`,
       );
     }
     this.count = validateHeader(pack);
     if (this.count > MAX_PACK_OBJECTS) {
-      throw new GitResourceLimitError(
+      throw new PushTooLargeError(
         `pack: object count exceeds the ${MAX_PACK_OBJECTS}-entry limit`,
       );
     }
+    this.#spend(
+      this.count * PUSH_COST.object + pack.byteLength * PUSH_COST.packByte,
+    );
     this.#pack = pack;
     this.#types = new Uint8Array(this.count);
     this.#sizes = new Uint32Array(this.count);
@@ -359,7 +364,7 @@ export class PackReader {
       if (type !== OBJ_OFS_DELTA && type !== OBJ_REF_DELTA) {
         const size = this.#sizes[current];
         ({ content } = this.#contents.reserve(current, size));
-        this.#spend(size);
+        this.#spend(size * PUSH_COST.wholeByte);
         inflateZlibInto(this.#pack, this.#starts[current], content);
         break;
       }
@@ -400,6 +405,7 @@ export class PackReader {
     ): Promise<void> => {
       assertObjectSize(type, content.byteLength);
       typeOf[entry] = type;
+      if (type === "tree") this.#spend(content.byteLength * PUSH_COST.treeByte);
       // Waiting for what is there already would add up over all objects.
       const hash = this.#hasher.id(type, content, true);
       const id = hash instanceof Uint8Array ? hash : await hash;
@@ -453,7 +459,7 @@ export class PackReader {
       if (length !== size) {
         throw new Error(`pack: inflated size ${length} != header size ${size}`);
       }
-      this.#spend(size);
+      this.#spend(size * (type ? PUSH_COST.wholeByte : PUSH_COST.deltaByte));
       cursor += bytesConsumed;
       this.#ends[entry] = cursor;
       if (bytesConsumed > MAX_GIT_COMPRESSED_OBJECT_BYTES) {
@@ -571,12 +577,10 @@ export class PackReader {
     throw new Error("pack: ofs-delta base offset not found");
   }
 
-  #spend(bytes: number): void {
-    this.#restoredBytes += bytes;
-    if (this.#restoredBytes > MAX_PACK_RESTORED_BYTES) {
-      throw new GitResourceLimitError(
-        `pack: restored objects exceed the ${MAX_PACK_RESTORED_BYTES}-byte limit`,
-      );
+  #spend(cost: number): void {
+    this.#cost += cost;
+    if (this.#cost > MAX_PUSH_COST) {
+      throw new PushTooLargeError("this push is too much work for one request");
     }
   }
 
@@ -591,7 +595,7 @@ export class PackReader {
     const known = this.#deltas.get(entry);
     if (known) return known;
     const delta = this.#scratchOf(this.#sizes[entry]);
-    this.#spend(delta.length);
+    this.#spend(delta.length * PUSH_COST.deltaByte);
     inflateZlibInto(this.#pack, this.#starts[entry], delta);
     return delta;
   }
@@ -605,7 +609,7 @@ export class PackReader {
       base.length,
       Math.max(0, Math.min(MAX_GIT_OBJECT_BYTES, room)),
     );
-    this.#spend(targetSize);
+    this.#spend(targetSize * PUSH_COST.restoredByte);
     const { content, kept } = this.#contents.reserve(entry, targetSize, base);
     runDelta(kept as Uint8Array, delta, start, content);
     return content;
@@ -615,7 +619,11 @@ export class PackReader {
     const cached = this.#externalContents.get(id);
     if (cached) return cached;
     const base = await this.#readExternalBase(id);
-    if (base) this.#externalContents.set(id, base, base.content.byteLength);
+    if (base) {
+      const size = base.content.byteLength;
+      this.#spend(size * PUSH_COST.externalByte);
+      this.#externalContents.set(id, base, size);
+    }
     return base;
   }
 

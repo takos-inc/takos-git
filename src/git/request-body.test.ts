@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { readGitRequestBody } from "./request-body.ts";
+import { readGitRequestBody, readPushBody } from "./request-body.ts";
 
 const TEXT = new TextEncoder().encode("0032want ".repeat(200));
 
@@ -43,5 +43,59 @@ describe("Git request body", () => {
         allowGzip: false,
       }),
     ).toEqual({ ok: false, reason: "unsupported_encoding" });
+  });
+});
+
+describe("the body of a push", () => {
+  const MiB = 1024 * 1024;
+  let sent = 0;
+  /** In pieces, as a push over 1 MiB arrives. */
+  function inPieces(bytes: Uint8Array, headers: Record<string, string> = {}): Request {
+    let at = 0;
+    return new Request("https://git.example/git/a/b.git/git-receive-pack", {
+      method: "POST",
+      headers,
+      body: new ReadableStream({
+        pull(controller) {
+          sent = at;
+          if (at >= bytes.length) return controller.close();
+          controller.enqueue(bytes.slice(at, (at += 300_001)));
+        },
+      }),
+    });
+  }
+
+  test("is the same whether its length is known or not", async () => {
+    for (const length of [0, 1, 8 * MiB, 8 * MiB + 1, 20 * MiB]) {
+      const bytes = new Uint8Array(length).map((_, i) => i % 251);
+      for (const request of [
+        inPieces(bytes), inPieces(bytes, { "content-length": String(length) }),
+      ]) {
+        const read = await readPushBody(request, 20 * MiB);
+        expect(read.ok && Buffer.compare(read.bytes, bytes)).toBe(0);
+      }
+    }
+  });
+
+  test("comes back in part when it is too long", async () => {
+    const bytes = new Uint8Array(21 * MiB).map((_, i) => i % 251);
+    for (const request of [
+      inPieces(bytes), inPieces(bytes, { "content-length": String(bytes.length) }),
+    ]) {
+      const read = await readPushBody(request, 20 * MiB);
+      if (read.ok || !read.beginning) throw new Error("expected the beginning");
+      expect(read.reason).toBe("too_large");
+      expect(read.beginning.length).toBeGreaterThan(19 * MiB);
+      expect(Buffer.compare(
+        read.beginning, bytes.subarray(0, read.beginning.length),
+      )).toBe(0);
+      // A client that is still sending would not read the answer.
+      expect(sent).toBeGreaterThanOrEqual(bytes.length);
+    }
+  });
+
+  test("is not taken compressed", async () => {
+    expect(await readPushBody(inPieces(TEXT, { "content-encoding": "gzip" }), MiB))
+      .toEqual({ ok: false, reason: "unsupported_encoding" });
   });
 });
