@@ -58,268 +58,55 @@ function isValidSha(sha) {
   return SHA1_PATTERN.test(sha);
 }
 
-// src/git/sha1.ts
-function bytesToHex(bytes) {
-  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-function hexToBytes(hex) {
-  const bytes = new Uint8Array(hex.length / 2);
-  for (let i = 0;i < hex.length; i += 2) {
-    bytes[i / 2] = parseInt(hex.slice(i, i + 2), 16);
+// src/git/byte-cache.ts
+class ByteCache {
+  maxBytes;
+  #entries = new Map;
+  #bytes = 0;
+  constructor(maxBytes) {
+    this.maxBytes = maxBytes;
   }
-  return bytes;
-}
-function toBufferSource(bytes) {
-  if (bytes.buffer instanceof ArrayBuffer) {
-    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  get(key) {
+    const entry = this.#entries.get(key);
+    if (!entry)
+      return;
+    this.#entries.delete(key);
+    this.#entries.set(key, entry);
+    return entry.value;
   }
-  return bytes.slice().buffer;
-}
-async function sha1(data) {
-  const hashBuffer = await crypto.subtle.digest("SHA-1", toBufferSource(data));
-  return hexFromBuffer(hashBuffer);
-}
-function hexFromBuffer(buffer) {
-  return bytesToHex(new Uint8Array(buffer));
-}
-function concatBytes(...arrays) {
-  let totalLength = 0;
-  for (const arr of arrays)
-    totalLength += arr.length;
-  const result = new Uint8Array(totalLength);
-  let offset = 0;
-  for (const arr of arrays) {
-    result.set(arr, offset);
-    offset += arr.length;
-  }
-  return result;
-}
-
-// src/git/object.ts
-var TEXT_ENCODER = new TextEncoder;
-var TEXT_DECODER = new TextDecoder;
-var NAME_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
-var BYTE_DECODER = new TextDecoder("windows-1252");
-var SLASH = TEXT_ENCODER.encode("/");
-function encodeBlob(content) {
-  const header = TEXT_ENCODER.encode(`blob ${content.length}\x00`);
-  return concatBytes(header, content);
-}
-function encodeTree(entries) {
-  const content = encodeTreeContent(entries);
-  const header = TEXT_ENCODER.encode(`tree ${content.length}\x00`);
-  return concatBytes(header, content);
-}
-function encodeTreeContent(entries) {
-  const parts = entries.map((entry) => {
-    const mode = entry.mode.replace(/^0+/, "");
-    return {
-      key: TEXT_ENCODER.encode(mode === "40000" ? `${entry.name}/` : entry.name),
-      bytes: concatBytes(TEXT_ENCODER.encode(`${mode} ${entry.name}\x00`), hexToBytes(entry.sha))
-    };
-  });
-  parts.sort((a, b) => compareBytes(a.key, b.key));
-  return concatBytes(...parts.map((part) => part.bytes));
-}
-function compareBytes(a, b) {
-  const length = Math.min(a.length, b.length);
-  for (let i = 0;i < length; i++) {
-    if (a[i] !== b[i])
-      return a[i] - b[i];
-  }
-  return a.length - b.length;
-}
-function formatSignature(prefix, sig) {
-  return `${prefix} ${sig.name} <${sig.email}> ${sig.timestamp} ${sig.tzOffset}`;
-}
-function encodeCommit(commit) {
-  const lines = [];
-  lines.push(`tree ${commit.tree}`);
-  for (const parent of commit.parents) {
-    lines.push(`parent ${parent}`);
-  }
-  lines.push(formatSignature("author", commit.author));
-  lines.push(formatSignature("committer", commit.committer));
-  lines.push("");
-  lines.push(commit.message);
-  const content = TEXT_ENCODER.encode(lines.join(`
-`));
-  const header = TEXT_ENCODER.encode(`commit ${content.length}\x00`);
-  return concatBytes(header, content);
-}
-function encodeCommitContent(commit) {
-  const lines = [];
-  lines.push(`tree ${commit.tree}`);
-  for (const parent of commit.parents) {
-    lines.push(`parent ${parent}`);
-  }
-  lines.push(formatSignature("author", commit.author));
-  lines.push(formatSignature("committer", commit.committer));
-  lines.push("");
-  lines.push(commit.message);
-  return TEXT_ENCODER.encode(lines.join(`
-`));
-}
-async function hashObject(type, content) {
-  const header = TEXT_ENCODER.encode(`${type} ${content.length}\x00`);
-  const full = concatBytes(header, content);
-  return sha1(full);
-}
-function decodeObjectHeader(raw) {
-  const nullIdx = raw.indexOf(0);
-  if (nullIdx === -1) {
-    throw new Error("Invalid git object: no null byte in header");
-  }
-  const headerStr = TEXT_DECODER.decode(raw.subarray(0, nullIdx));
-  const spaceIdx = headerStr.indexOf(" ");
-  if (spaceIdx === -1)
-    throw new Error("Invalid git object header");
-  const typeValue = headerStr.substring(0, spaceIdx);
-  if (typeValue !== "blob" && typeValue !== "tree" && typeValue !== "commit" && typeValue !== "tag") {
-    throw new Error("Invalid git object header type");
-  }
-  const type = typeValue;
-  const sizeText = headerStr.substring(spaceIdx + 1);
-  if (!/^(0|[1-9][0-9]*)$/u.test(sizeText)) {
-    throw new Error("Invalid git object header size");
-  }
-  const size = Number.parseInt(sizeText, 10);
-  if (!Number.isSafeInteger(size)) {
-    throw new Error("Invalid git object header size");
-  }
-  return { type, size, contentOffset: nullIdx + 1 };
-}
-function decodeObject(raw) {
-  const { type, size, contentOffset } = decodeObjectHeader(raw);
-  const content = raw.subarray(contentOffset);
-  if (content.byteLength !== size) {
-    throw new Error("Invalid git object: declared size does not match content");
-  }
-  return { type, content };
-}
-
-class MalformedTreeError extends Error {
-  constructor(problem) {
-    super(`malformed tree: ${problem}`);
-    this.name = "MalformedTreeError";
-  }
-}
-var TREE_ENTRY_MODE = /^(?:40000|100[0-7]{3}|120000|160000)$/u;
-var HFS_IGNORED = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/gu;
-function isDotGit(name) {
-  if (name.replace(HFS_IGNORED, "").toLowerCase() === ".git")
-    return true;
-  return name.split("\\").some((part) => /^(?:\.git|git~1)[ .]*(?::|$)/iu.test(part));
-}
-function nameProblem(name) {
-  if (name === "")
-    return "empty entry name";
-  if (name.includes("/"))
-    return "entry name contains a slash";
-  if (name === "." || name === ".." || isDotGit(name)) {
-    return "reserved entry name";
-  }
-  return null;
-}
-function parseTree(content) {
-  const entries = [];
-  const names = new Set;
-  let problem = null;
-  let misordered = false;
-  let previousKey = null;
-  let offset = 0;
-  while (offset < content.length) {
-    const spaceIdx = content.indexOf(32, offset);
-    const nullIdx = spaceIdx === -1 ? -1 : content.indexOf(0, spaceIdx + 1);
-    if (nullIdx === -1 || nullIdx + 21 > content.length) {
-      problem ??= "truncated entry";
-      break;
-    }
-    const mode = TEXT_DECODER.decode(content.subarray(offset, spaceIdx)).replace(/^0+/u, "");
-    if (!TREE_ENTRY_MODE.test(mode))
-      problem ??= "invalid entry mode";
-    const nameBytes = content.subarray(spaceIdx + 1, nullIdx);
-    const name = NAME_DECODER.decode(nameBytes);
-    problem ??= nameProblem(name);
-    const byteName = BYTE_DECODER.decode(nameBytes);
-    if (names.has(byteName))
-      problem ??= "duplicate entry name";
-    names.add(byteName);
-    const key = mode === "40000" ? concatBytes(nameBytes, SLASH) : nameBytes;
-    if (previousKey && compareBytes(previousKey, key) > 0)
-      misordered = true;
-    previousKey = key;
-    const shaBytes = content.subarray(nullIdx + 1, nullIdx + 21);
-    const sha = bytesToHex(shaBytes);
-    entries.push({ mode: mode.padStart(6, "0"), name, sha });
-    offset = nullIdx + 21;
-  }
-  return { entries, problem, misordered };
-}
-function decodeTree(content) {
-  return parseTree(content).entries;
-}
-function assertCanonicalTree(content) {
-  const { problem, misordered } = parseTree(content);
-  if (problem)
-    throw new MalformedTreeError(problem);
-  if (misordered)
-    throw new MalformedTreeError("entries are not sorted");
-}
-function isLegacyOrder(entries) {
-  const key = (entry) => entry.mode === "040000" ? `${entry.name}/` : entry.name;
-  return entries.every((entry, i) => i === 0 || key(entries[i - 1]) < key(entry));
-}
-function decodeStoredTree(content) {
-  const { entries, problem, misordered } = parseTree(content);
-  if (problem)
-    throw new MalformedTreeError(problem);
-  if (misordered && !isLegacyOrder(entries)) {
-    throw new MalformedTreeError("entries are not sorted");
-  }
-  return entries;
-}
-function decodeCommit(content) {
-  const text = TEXT_DECODER.decode(content);
-  const blankLineIdx = text.indexOf(`
-
-`);
-  const headerSection = blankLineIdx !== -1 ? text.substring(0, blankLineIdx) : text;
-  const message = blankLineIdx !== -1 ? text.substring(blankLineIdx + 2) : "";
-  let tree = "";
-  const parents = [];
-  let author = null;
-  let committer = null;
-  for (const line of headerSection.split(`
-`)) {
-    if (line.startsWith("tree ")) {
-      tree = line.substring(5);
-    } else if (line.startsWith("parent ")) {
-      parents.push(line.substring(7));
-    } else if (line.startsWith("author ")) {
-      author = parseSignature(line.substring(7));
-    } else if (line.startsWith("committer ")) {
-      committer = parseSignature(line.substring(10));
+  set(key, value, bytes) {
+    this.delete(key);
+    this.#entries.set(key, { value, bytes });
+    this.#bytes += bytes;
+    for (const [oldest, entry] of this.#entries) {
+      if (this.#bytes <= this.maxBytes || oldest === key)
+        break;
+      this.#entries.delete(oldest);
+      this.#bytes -= entry.bytes;
     }
   }
-  if (!tree || !author || !committer) {
-    throw new Error("Invalid commit object: missing required fields");
+  delete(key) {
+    const entry = this.#entries.get(key);
+    if (!entry)
+      return;
+    this.#entries.delete(key);
+    this.#bytes -= entry.bytes;
   }
-  return { sha: "", tree, parents, author, committer, message };
 }
-function parseSignature(raw) {
-  const emailEnd = raw.lastIndexOf(">");
-  if (emailEnd === -1)
-    throw new Error("Invalid signature: no email");
-  const emailStart = raw.lastIndexOf("<", emailEnd);
-  if (emailStart === -1)
-    throw new Error("Invalid signature: no email start");
-  const name = raw.substring(0, emailStart).trim();
-  const email = raw.substring(emailStart + 1, emailEnd);
-  const rest = raw.substring(emailEnd + 1).trim().split(" ");
-  const timestamp = parseInt(rest[0], 10);
-  const tzOffset = rest[1] || "+0000";
-  return { name, email, timestamp, tzOffset };
+async function eachWithLimit(items, limit, task) {
+  let next = 0;
+  let failed = false;
+  const worker = async () => {
+    while (next < items.length && !failed) {
+      try {
+        await task(items[next++]);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
 }
 
 // src/git/limits.ts
@@ -328,213 +115,26 @@ var MAX_GIT_RAW_OBJECT_BYTES = MAX_GIT_OBJECT_BYTES + 128;
 var MAX_GIT_COMPRESSED_OBJECT_BYTES = 33 * 1024 * 1024;
 var MAX_TAG_OBJECT_BYTES = 64 * 1024;
 var MAX_PACK_BYTES = 48 * 1024 * 1024;
-var MAX_PACK_INFLATED_BYTES = 48 * 1024 * 1024;
 var MAX_PACK_OBJECTS = 1e5;
+var MAX_PACK_RESTORED_BYTES = 2 * 1024 * 1024 * 1024;
 var MAX_DELTA_DEPTH = 50;
 var MAX_REACHABLE_OBJECTS = 1e5;
+var MAX_INDEXED_OBJECTS = 200000;
 var MAX_TREE_DEPTH = 256;
 var MAX_TAG_PEEL_DEPTH = 10;
 var MAX_UPLOAD_PACK_REQUEST_BYTES = 1024 * 1024;
 var MAX_RECEIVE_PACK_REQUEST_BYTES = 64 * 1024 * 1024;
+var MAX_PACK_WORKING_BYTES = 88 * 1024 * 1024;
+var PACK_READER_CACHE_BYTES = 8 * 1024 * 1024;
+var STORED_PACK_BYTES = 4 * 1024 * 1024;
+var LOOSE_CACHE_BYTES = 16 * 1024 * 1024;
+var PACK_CACHE_BYTES = 12 * 1024 * 1024;
 
 class GitResourceLimitError extends Error {
   constructor(message) {
     super(message);
     this.name = "GitResourceLimitError";
   }
-}
-
-// src/git/object-store.ts
-var OBJECT_PREFIX = "objects";
-function assertCompressedSize(bytes) {
-  if (bytes.byteLength > MAX_GIT_COMPRESSED_OBJECT_BYTES) {
-    throw new GitResourceLimitError(`Compressed Git object exceeds the ${MAX_GIT_COMPRESSED_OBJECT_BYTES}-byte limit`);
-  }
-}
-
-class GitObjectTooLargeError extends GitResourceLimitError {
-  maxBytes;
-  constructor(maxBytes) {
-    super(`Git object exceeds the ${maxBytes}-byte read limit`);
-    this.maxBytes = maxBytes;
-    this.name = "GitObjectTooLargeError";
-  }
-}
-function getObjectKey(sha) {
-  return `${OBJECT_PREFIX}/${sha.substring(0, 2)}/${sha.substring(2)}`;
-}
-function toArrayBufferView(data) {
-  const bytes = new Uint8Array(data.byteLength);
-  bytes.set(data);
-  return bytes;
-}
-async function deflate(data) {
-  const cs = new CompressionStream("deflate");
-  const writer = cs.writable.getWriter();
-  const write = (async () => {
-    await writer.write(toArrayBufferView(data));
-    await writer.close();
-  })();
-  const chunks = [];
-  const reader = cs.readable.getReader();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done)
-      break;
-    chunks.push(value);
-  }
-  await write;
-  return concatBytes(...chunks);
-}
-async function inflate(data, maxOutputBytes = MAX_GIT_RAW_OBJECT_BYTES) {
-  const ds = new DecompressionStream("deflate");
-  const writer = ds.writable.getWriter();
-  const write = (async () => {
-    await writer.write(toArrayBufferView(data));
-    await writer.close();
-  })();
-  const chunks = [];
-  let total = 0;
-  const reader = ds.readable.getReader();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done)
-      break;
-    total += value.byteLength;
-    if (total > maxOutputBytes) {
-      await reader.cancel();
-      await write.catch(() => {
-        return;
-      });
-      throw new GitObjectTooLargeError(maxOutputBytes);
-    }
-    chunks.push(value);
-  }
-  await write;
-  return concatBytes(...chunks);
-}
-async function putBlob(bucket, content) {
-  if (content.byteLength > MAX_GIT_OBJECT_BYTES) {
-    throw new GitResourceLimitError(`Git object exceeds the ${MAX_GIT_OBJECT_BYTES}-byte limit`);
-  }
-  const sha = await hashObject("blob", content);
-  const key = getObjectKey(sha);
-  const existing = await bucket.head(key);
-  if (existing)
-    return sha;
-  const raw = encodeBlob(content);
-  const compressed = await deflate(raw);
-  assertCompressedSize(compressed);
-  await bucket.put(key, compressed);
-  return sha;
-}
-async function putTree(bucket, entries) {
-  const treeContent = encodeTreeContent(entries);
-  assertCanonicalTree(treeContent);
-  if (treeContent.byteLength > MAX_GIT_OBJECT_BYTES) {
-    throw new GitResourceLimitError(`Git object exceeds the ${MAX_GIT_OBJECT_BYTES}-byte limit`);
-  }
-  const sha = await hashObject("tree", treeContent);
-  const key = getObjectKey(sha);
-  const existing = await bucket.head(key);
-  if (existing)
-    return sha;
-  const raw = encodeTree(entries);
-  const compressed = await deflate(raw);
-  assertCompressedSize(compressed);
-  await bucket.put(key, compressed);
-  return sha;
-}
-async function putCommit(bucket, commit) {
-  const commitContent = encodeCommitContent(commit);
-  if (commitContent.byteLength > MAX_GIT_OBJECT_BYTES) {
-    throw new GitResourceLimitError(`Git object exceeds the ${MAX_GIT_OBJECT_BYTES}-byte limit`);
-  }
-  const sha = await hashObject("commit", commitContent);
-  const key = getObjectKey(sha);
-  const existing = await bucket.head(key);
-  if (existing)
-    return sha;
-  const raw = encodeCommit(commit);
-  const compressed = await deflate(raw);
-  assertCompressedSize(compressed);
-  await bucket.put(key, compressed);
-  return sha;
-}
-async function putRawObject(bucket, raw) {
-  if (raw.byteLength > MAX_GIT_RAW_OBJECT_BYTES) {
-    throw new GitResourceLimitError(`Raw Git object exceeds the ${MAX_GIT_RAW_OBJECT_BYTES}-byte limit`);
-  }
-  const sha = await sha1(raw);
-  const key = getObjectKey(sha);
-  const existing = await bucket.head(key);
-  if (existing)
-    return sha;
-  const compressed = await deflate(raw);
-  assertCompressedSize(compressed);
-  await bucket.put(key, compressed);
-  return sha;
-}
-async function putObject(bucket, type, content) {
-  const maxBytes = type === "tag" ? MAX_TAG_OBJECT_BYTES : MAX_GIT_OBJECT_BYTES;
-  if (content.byteLength > maxBytes) {
-    throw new GitResourceLimitError(`Git object exceeds the ${maxBytes}-byte limit`);
-  }
-  const header = new TextEncoder().encode(`${type} ${content.length}\x00`);
-  return putRawObject(bucket, concatBytes(header, content));
-}
-async function getRawObject(bucket, sha, maxBytes = MAX_GIT_RAW_OBJECT_BYTES) {
-  if (!isValidSha(sha))
-    return null;
-  const key = getObjectKey(sha);
-  const obj = await bucket.get(key);
-  if (!obj)
-    return null;
-  if (obj.size !== undefined && (!Number.isSafeInteger(obj.size) || obj.size < 0 || obj.size > MAX_GIT_COMPRESSED_OBJECT_BYTES)) {
-    throw new GitResourceLimitError(`Compressed Git object exceeds the ${MAX_GIT_COMPRESSED_OBJECT_BYTES}-byte limit`);
-  }
-  const compressed = new Uint8Array(await obj.arrayBuffer());
-  assertCompressedSize(compressed);
-  return inflate(compressed, Math.min(maxBytes, MAX_GIT_RAW_OBJECT_BYTES));
-}
-async function getObject(bucket, sha, maxContentBytes = MAX_GIT_OBJECT_BYTES) {
-  const effectiveMaxContentBytes = Math.min(maxContentBytes, MAX_GIT_OBJECT_BYTES);
-  const maxRawBytes = effectiveMaxContentBytes + 128;
-  const raw = await getRawObject(bucket, sha, maxRawBytes);
-  if (!raw)
-    return null;
-  const object = decodeObject(raw);
-  if (object.content.byteLength > effectiveMaxContentBytes) {
-    throw new GitObjectTooLargeError(effectiveMaxContentBytes);
-  }
-  return object;
-}
-async function getBlob(bucket, sha, maxBytes = MAX_GIT_OBJECT_BYTES) {
-  const obj = await getObject(bucket, sha, maxBytes);
-  if (!obj || obj.type !== "blob")
-    return null;
-  return obj.content;
-}
-async function getTreeEntries(bucket, sha, maxBytes = MAX_GIT_OBJECT_BYTES) {
-  const obj = await getObject(bucket, sha, maxBytes);
-  if (!obj || obj.type !== "tree")
-    return null;
-  return decodeStoredTree(obj.content);
-}
-async function getCommitData(bucket, sha, maxBytes = MAX_GIT_OBJECT_BYTES) {
-  const obj = await getObject(bucket, sha, maxBytes);
-  if (!obj || obj.type !== "commit")
-    return null;
-  const commit = decodeCommit(obj.content);
-  commit.sha = sha;
-  return commit;
-}
-async function objectExists(bucket, sha) {
-  if (!isValidSha(sha))
-    return false;
-  const key = getObjectKey(sha);
-  const obj = await bucket.head(key);
-  return obj !== null;
 }
 
 // src/git/inflate-raw.ts
@@ -809,7 +409,7 @@ class OutBuffer {
     this.length = dst;
   }
   toUint8Array() {
-    return this.data.slice(0, this.length);
+    return this.length === this.data.length ? this.data : this.data.slice(0, this.length);
   }
 }
 var FIXED_LIT = (() => {
@@ -927,6 +527,20 @@ function inflateRawAt(buf, offset, maxOutputBytes = MAX_GIT_RAW_OBJECT_BYTES) {
     bytesConsumed: reader.bytesConsumed(offset)
   };
 }
+function adler32(data) {
+  let a = 1;
+  let b = 0;
+  for (let offset = 0;offset < data.length; ) {
+    const end = Math.min(offset + 5552, data.length);
+    while (offset < end) {
+      a += data[offset++];
+      b += a;
+    }
+    a %= 65521;
+    b %= 65521;
+  }
+  return (b << 16 | a) >>> 0;
+}
 function inflateZlibAt(buf, offset, maxOutputBytes = MAX_GIT_RAW_OBJECT_BYTES) {
   if (offset < 0 || offset + 2 > buf.length) {
     throw new Error("inflate: zlib header out of range");
@@ -939,20 +553,1067 @@ function inflateZlibAt(buf, offset, maxOutputBytes = MAX_GIT_RAW_OBJECT_BYTES) {
   if ((cmf << 8 | flg) % 31 !== 0) {
     throw new Error("inflate: zlib header checksum failed");
   }
-  let deflateStart = offset + 2;
+  if (cmf >> 4 > 7)
+    throw new Error("inflate: invalid zlib window size");
   if (flg & 32) {
-    if (deflateStart + 4 > buf.length) {
-      throw new Error("inflate: truncated zlib preset dictionary id");
-    }
-    deflateStart += 4;
+    throw new Error("inflate: zlib preset dictionaries are not supported");
   }
-  const raw = inflateRawAt(buf, deflateStart, maxOutputBytes);
-  const headerLen = deflateStart - offset;
-  const consumed = headerLen + raw.bytesConsumed + 4;
-  if (offset + consumed > buf.length) {
+  const raw = inflateRawAt(buf, offset + 2, maxOutputBytes);
+  const trailer = offset + 2 + raw.bytesConsumed;
+  if (trailer + 4 > buf.length) {
     throw new Error("inflate: truncated zlib adler32 trailer");
   }
-  return { output: raw.output, bytesConsumed: consumed };
+  const expected = (buf[trailer] << 24 | buf[trailer + 1] << 16 | buf[trailer + 2] << 8 | buf[trailer + 3]) >>> 0;
+  if (adler32(raw.output) !== expected) {
+    throw new Error("inflate: zlib adler32 mismatch");
+  }
+  return { output: raw.output, bytesConsumed: trailer + 4 - offset };
+}
+
+// src/git/sha1.ts
+function bytesToHex(bytes) {
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function hexToBytes(hex) {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0;i < hex.length; i += 2) {
+    bytes[i / 2] = parseInt(hex.slice(i, i + 2), 16);
+  }
+  return bytes;
+}
+function toBufferSource(bytes) {
+  if (bytes.buffer instanceof ArrayBuffer) {
+    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
+  return bytes.slice().buffer;
+}
+async function sha1(data) {
+  const hashBuffer = await crypto.subtle.digest("SHA-1", toBufferSource(data));
+  return hexFromBuffer(hashBuffer);
+}
+function hexFromBuffer(buffer) {
+  return bytesToHex(new Uint8Array(buffer));
+}
+function concatBytes(...arrays) {
+  if (arrays.length === 1)
+    return arrays[0];
+  let totalLength = 0;
+  for (const arr of arrays)
+    totalLength += arr.length;
+  const result = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const arr of arrays) {
+    result.set(arr, offset);
+    offset += arr.length;
+  }
+  return result;
+}
+
+class Sha1 {
+  #state = new Uint32Array([
+    1732584193,
+    4023233417,
+    2562383102,
+    271733878,
+    3285377520
+  ]);
+  #words = new Int32Array(80);
+  #tail = new Uint8Array(64);
+  #tailLength = 0;
+  #length = 0;
+  update(data) {
+    this.#length += data.length;
+    let offset = 0;
+    if (this.#tailLength > 0) {
+      offset = Math.min(64 - this.#tailLength, data.length);
+      this.#tail.set(data.subarray(0, offset), this.#tailLength);
+      this.#tailLength += offset;
+      if (this.#tailLength < 64)
+        return this;
+      this.#blocks(this.#tail, 0, 64);
+      this.#tailLength = 0;
+    }
+    const end = offset + (data.length - offset & ~63);
+    this.#blocks(data, offset, end);
+    if (end < data.length) {
+      this.#tail.set(data.subarray(end));
+      this.#tailLength = data.length - end;
+    }
+    return this;
+  }
+  digest() {
+    const length = this.#length;
+    const padding = new Uint8Array((this.#tailLength < 56 ? 64 : 128) - this.#tailLength);
+    padding[0] = 128;
+    const view = new DataView(padding.buffer);
+    view.setUint32(padding.length - 8, Math.floor(length / 2 ** 29));
+    view.setUint32(padding.length - 4, length * 8 % 2 ** 32);
+    this.update(padding);
+    const result = new Uint8Array(20);
+    const out = new DataView(result.buffer);
+    for (let i = 0;i < 5; i++)
+      out.setUint32(i * 4, this.#state[i]);
+    return result;
+  }
+  #blocks(data, start, end) {
+    const w = this.#words;
+    const state = this.#state;
+    let h0 = state[0] | 0;
+    let h1 = state[1] | 0;
+    let h2 = state[2] | 0;
+    let h3 = state[3] | 0;
+    let h4 = state[4] | 0;
+    for (let block = start;block < end; block += 64) {
+      for (let i = 0, p = block;i < 16; i++, p += 4) {
+        w[i] = data[p] << 24 | data[p + 1] << 16 | data[p + 2] << 8 | data[p + 3];
+      }
+      for (let i = 16;i < 80; i++) {
+        const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+        w[i] = x << 1 | x >>> 31;
+      }
+      let a = h0;
+      let b = h1;
+      let c = h2;
+      let d = h3;
+      let e = h4;
+      for (let i = 0;i < 80; i++) {
+        const mix = i < 20 ? (d ^ b & (c ^ d)) + 1518500249 : i < 40 ? (b ^ c ^ d) + 1859775393 : i < 60 ? (b & c | d & (b | c)) + 2400959708 : (b ^ c ^ d) + 3395469782;
+        const next = (a << 5 | a >>> 27) + mix + e + w[i] | 0;
+        e = d;
+        d = c;
+        c = b << 30 | b >>> 2;
+        b = a;
+        a = next;
+      }
+      h0 = h0 + a | 0;
+      h1 = h1 + b | 0;
+      h2 = h2 + c | 0;
+      h3 = h3 + d | 0;
+      h4 = h4 + e | 0;
+    }
+    state[0] = h0;
+    state[1] = h1;
+    state[2] = h2;
+    state[3] = h3;
+    state[4] = h4;
+  }
+}
+
+// src/git/pack-common.ts
+var TEXT_ENCODER = new TextEncoder;
+var TEXT_DECODER = new TextDecoder;
+var PACK_OBJ = {
+  COMMIT: 1,
+  TREE: 2,
+  BLOB: 3,
+  TAG: 4,
+  OFS_DELTA: 6,
+  REF_DELTA: 7
+};
+var TYPE_TO_NUMBER = {
+  commit: PACK_OBJ.COMMIT,
+  tree: PACK_OBJ.TREE,
+  blob: PACK_OBJ.BLOB,
+  tag: PACK_OBJ.TAG
+};
+var NUMBER_TO_TYPE = {
+  [PACK_OBJ.COMMIT]: "commit",
+  [PACK_OBJ.TREE]: "tree",
+  [PACK_OBJ.BLOB]: "blob",
+  [PACK_OBJ.TAG]: "tag"
+};
+function gitTypeToNumber(type) {
+  const n = TYPE_TO_NUMBER[type];
+  if (n === undefined)
+    throw new Error(`unknown git object type: ${type}`);
+  return n;
+}
+function numberToGitType(n) {
+  const t = NUMBER_TO_TYPE[n];
+  if (t === undefined)
+    throw new Error(`not a base git object type: ${n}`);
+  return t;
+}
+function encodePackObjectHeader(type, size) {
+  const bytes = [];
+  let b = type << 4 | size & 15;
+  size = Math.floor(size / 16);
+  while (size > 0) {
+    bytes.push(b | 128);
+    b = size & 127;
+    size = Math.floor(size / 128);
+  }
+  bytes.push(b);
+  return new Uint8Array(bytes);
+}
+var PKT_FLUSH = TEXT_ENCODER.encode("0000");
+function toHex4(n) {
+  return n.toString(16).padStart(4, "0");
+}
+function pktLine(payload) {
+  const len = payload.length + 4;
+  if (len > 65535)
+    throw new Error("pkt-line payload too large");
+  return concatBytes(TEXT_ENCODER.encode(toHex4(len)), payload);
+}
+function pktLineString(text) {
+  return pktLine(TEXT_ENCODER.encode(text));
+}
+function parsePktLines(data) {
+  const lines = [];
+  let offset = 0;
+  while (offset + 4 <= data.length) {
+    const hex = TEXT_DECODER.decode(data.subarray(offset, offset + 4));
+    const len = parseInt(hex, 16);
+    if (Number.isNaN(len))
+      throw new Error(`invalid pkt-line length: ${hex}`);
+    if (len === 0 || len === 1 || len === 2) {
+      lines.push({ payload: null });
+      offset += 4;
+      continue;
+    }
+    if (len < 4)
+      throw new Error(`invalid pkt-line length: ${len}`);
+    const end = offset + len;
+    if (end > data.length)
+      throw new Error("truncated pkt-line");
+    lines.push({ payload: data.subarray(offset + 4, end) });
+    offset = end;
+  }
+  return lines;
+}
+
+// src/git/object.ts
+var TEXT_ENCODER2 = new TextEncoder;
+var TEXT_DECODER2 = new TextDecoder;
+var NAME_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
+var BYTE_DECODER = new TextDecoder("windows-1252");
+var SLASH = TEXT_ENCODER2.encode("/");
+function encodeBlob(content) {
+  const header = TEXT_ENCODER2.encode(`blob ${content.length}\x00`);
+  return concatBytes(header, content);
+}
+function encodeTree(entries) {
+  const content = encodeTreeContent(entries);
+  const header = TEXT_ENCODER2.encode(`tree ${content.length}\x00`);
+  return concatBytes(header, content);
+}
+function encodeTreeContent(entries) {
+  const parts = entries.map((entry) => {
+    const mode = entry.mode.replace(/^0+/, "");
+    return {
+      key: TEXT_ENCODER2.encode(mode === "40000" ? `${entry.name}/` : entry.name),
+      bytes: concatBytes(TEXT_ENCODER2.encode(`${mode} ${entry.name}\x00`), hexToBytes(entry.sha))
+    };
+  });
+  parts.sort((a, b) => compareBytes(a.key, b.key));
+  return concatBytes(...parts.map((part) => part.bytes));
+}
+function compareBytes(a, b) {
+  const length = Math.min(a.length, b.length);
+  for (let i = 0;i < length; i++) {
+    if (a[i] !== b[i])
+      return a[i] - b[i];
+  }
+  return a.length - b.length;
+}
+function formatSignature(prefix, sig) {
+  return `${prefix} ${sig.name} <${sig.email}> ${sig.timestamp} ${sig.tzOffset}`;
+}
+function encodeCommit(commit) {
+  const lines = [];
+  lines.push(`tree ${commit.tree}`);
+  for (const parent of commit.parents) {
+    lines.push(`parent ${parent}`);
+  }
+  lines.push(formatSignature("author", commit.author));
+  lines.push(formatSignature("committer", commit.committer));
+  lines.push("");
+  lines.push(commit.message);
+  const content = TEXT_ENCODER2.encode(lines.join(`
+`));
+  const header = TEXT_ENCODER2.encode(`commit ${content.length}\x00`);
+  return concatBytes(header, content);
+}
+function encodeCommitContent(commit) {
+  const lines = [];
+  lines.push(`tree ${commit.tree}`);
+  for (const parent of commit.parents) {
+    lines.push(`parent ${parent}`);
+  }
+  lines.push(formatSignature("author", commit.author));
+  lines.push(formatSignature("committer", commit.committer));
+  lines.push("");
+  lines.push(commit.message);
+  return TEXT_ENCODER2.encode(lines.join(`
+`));
+}
+async function hashObject(type, content) {
+  const header = TEXT_ENCODER2.encode(`${type} ${content.length}\x00`);
+  const full = concatBytes(header, content);
+  return sha1(full);
+}
+var LARGE_OBJECT_BYTES = 4 * 1024 * 1024;
+var SMALL_OBJECT_BYTES = 4 * 1024;
+
+class ObjectHasher {
+  #buffer = new Uint8Array(64 * 1024);
+  async id(type, content) {
+    const header = TEXT_ENCODER2.encode(`${type} ${content.length}\x00`);
+    if (content.length <= SMALL_OBJECT_BYTES || content.length > LARGE_OBJECT_BYTES) {
+      return new Sha1().update(header).update(content).digest();
+    }
+    const length = header.length + content.length;
+    if (length > this.#buffer.length)
+      this.#buffer = new Uint8Array(length * 2);
+    this.#buffer.set(header);
+    this.#buffer.set(content, header.length);
+    const hash = await crypto.subtle.digest("SHA-1", this.#buffer.subarray(0, length));
+    return new Uint8Array(hash);
+  }
+}
+function decodeObjectHeader(raw) {
+  const nullIdx = raw.indexOf(0);
+  if (nullIdx === -1) {
+    throw new Error("Invalid git object: no null byte in header");
+  }
+  const headerStr = TEXT_DECODER2.decode(raw.subarray(0, nullIdx));
+  const spaceIdx = headerStr.indexOf(" ");
+  if (spaceIdx === -1)
+    throw new Error("Invalid git object header");
+  const typeValue = headerStr.substring(0, spaceIdx);
+  if (typeValue !== "blob" && typeValue !== "tree" && typeValue !== "commit" && typeValue !== "tag") {
+    throw new Error("Invalid git object header type");
+  }
+  const type = typeValue;
+  const sizeText = headerStr.substring(spaceIdx + 1);
+  if (!/^(0|[1-9][0-9]*)$/u.test(sizeText)) {
+    throw new Error("Invalid git object header size");
+  }
+  const size = Number.parseInt(sizeText, 10);
+  if (!Number.isSafeInteger(size)) {
+    throw new Error("Invalid git object header size");
+  }
+  return { type, size, contentOffset: nullIdx + 1 };
+}
+function decodeObject(raw) {
+  const { type, size, contentOffset } = decodeObjectHeader(raw);
+  const content = raw.subarray(contentOffset);
+  if (content.byteLength !== size) {
+    throw new Error("Invalid git object: declared size does not match content");
+  }
+  return { type, content };
+}
+
+class MalformedTreeError extends Error {
+  constructor(problem) {
+    super(`malformed tree: ${problem}`);
+    this.name = "MalformedTreeError";
+  }
+}
+var TREE_ENTRY_MODE = /^(?:40000|100[0-7]{3}|120000|160000)$/u;
+var HFS_IGNORED = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/gu;
+function isDotGit(name) {
+  if (name.replace(HFS_IGNORED, "").toLowerCase() === ".git")
+    return true;
+  return name.split("\\").some((part) => /^(?:\.git|git~1)[ .]*(?::|$)/iu.test(part));
+}
+function nameProblem(name) {
+  if (name === "")
+    return "empty entry name";
+  if (name.includes("/"))
+    return "entry name contains a slash";
+  if (name === "." || name === ".." || isDotGit(name)) {
+    return "reserved entry name";
+  }
+  return null;
+}
+function parseTree(content) {
+  const entries = [];
+  const names = new Set;
+  let problem = null;
+  let misordered = false;
+  let previousKey = null;
+  let offset = 0;
+  while (offset < content.length) {
+    const spaceIdx = content.indexOf(32, offset);
+    const nullIdx = spaceIdx === -1 ? -1 : content.indexOf(0, spaceIdx + 1);
+    if (nullIdx === -1 || nullIdx + 21 > content.length) {
+      problem ??= "truncated entry";
+      break;
+    }
+    const mode = TEXT_DECODER2.decode(content.subarray(offset, spaceIdx)).replace(/^0+/u, "");
+    if (!TREE_ENTRY_MODE.test(mode))
+      problem ??= "invalid entry mode";
+    const nameBytes = content.subarray(spaceIdx + 1, nullIdx);
+    const name = NAME_DECODER.decode(nameBytes);
+    problem ??= nameProblem(name);
+    const byteName = BYTE_DECODER.decode(nameBytes);
+    if (names.has(byteName))
+      problem ??= "duplicate entry name";
+    names.add(byteName);
+    const key = mode === "40000" ? concatBytes(nameBytes, SLASH) : nameBytes;
+    if (previousKey && compareBytes(previousKey, key) > 0)
+      misordered = true;
+    previousKey = key;
+    const shaBytes = content.subarray(nullIdx + 1, nullIdx + 21);
+    const sha = bytesToHex(shaBytes);
+    entries.push({ mode: mode.padStart(6, "0"), name, sha });
+    offset = nullIdx + 21;
+  }
+  return { entries, problem, misordered };
+}
+var DOT_GIT_END = new Set([32, 46, 58]);
+function scanCanonicalTree(content, visit) {
+  let previousStart = 0;
+  let previousEnd = 0;
+  let previousDirectory = false;
+  let offset = 0;
+  while (offset < content.length) {
+    let mode = 0;
+    while (content[offset] !== 32) {
+      const digit = content[offset++] - 48;
+      if (!(digit >= 0 && digit <= 7) || mode === 0 && digit === 0)
+        return false;
+      mode = mode * 8 + digit;
+      if (mode > 57344)
+        return false;
+    }
+    const directory = mode === 16384;
+    if (!directory && mode !== 33188 && mode !== 33261 && mode !== 40960 && mode !== 57344)
+      return false;
+    const start = offset + 1;
+    let end = start;
+    for (;content[end] !== 0; end++) {
+      const byte = content[end];
+      if (byte === undefined || byte === 47 || byte === 92 || byte === 126 || byte >= 128)
+        return false;
+    }
+    const length = end - start;
+    if (length === 0 || end + 21 > content.length)
+      return false;
+    if (content[start] === 46) {
+      if (length === 1 || length === 2 && content[start + 1] === 46)
+        return false;
+      if ((content[start + 1] | 32) === 103 && (content[start + 2] | 32) === 105 && (content[start + 3] | 32) === 116 && (length === 4 || DOT_GIT_END.has(content[start + 4])))
+        return false;
+    }
+    if (previousEnd > 0) {
+      const previousLength = previousEnd - previousStart;
+      let i = 0;
+      while (i < length && i < previousLength && content[start + i] === content[previousStart + i])
+        i += 1;
+      if (i === length)
+        return false;
+      const before = i < previousLength ? content[previousStart + i] : previousDirectory ? 47 : 0;
+      if (before >= content[start + i])
+        return false;
+    }
+    previousStart = start;
+    previousEnd = end;
+    previousDirectory = directory;
+    if (mode !== 57344)
+      visit(directory, content, end + 1);
+    offset = end + 21;
+  }
+  return true;
+}
+function decodeTree(content) {
+  return parseTree(content).entries;
+}
+function assertCanonicalTree(content) {
+  const { problem, misordered } = parseTree(content);
+  if (problem)
+    throw new MalformedTreeError(problem);
+  if (misordered)
+    throw new MalformedTreeError("entries are not sorted");
+}
+function isLegacyOrder(entries) {
+  const key = (entry) => entry.mode === "040000" ? `${entry.name}/` : entry.name;
+  return entries.every((entry, i) => i === 0 || key(entries[i - 1]) < key(entry));
+}
+function decodeStoredTree(content) {
+  const { entries, problem, misordered } = parseTree(content);
+  if (problem)
+    throw new MalformedTreeError(problem);
+  if (misordered && !isLegacyOrder(entries)) {
+    throw new MalformedTreeError("entries are not sorted");
+  }
+  return entries;
+}
+function decodeCommit(content) {
+  const text = TEXT_DECODER2.decode(content);
+  const blankLineIdx = text.indexOf(`
+
+`);
+  const headerSection = blankLineIdx !== -1 ? text.substring(0, blankLineIdx) : text;
+  const message = blankLineIdx !== -1 ? text.substring(blankLineIdx + 2) : "";
+  let tree = "";
+  const parents = [];
+  let author = null;
+  let committer = null;
+  for (const line of headerSection.split(`
+`)) {
+    if (line.startsWith("tree ")) {
+      tree = line.substring(5);
+    } else if (line.startsWith("parent ")) {
+      parents.push(line.substring(7));
+    } else if (line.startsWith("author ")) {
+      author = parseSignature(line.substring(7));
+    } else if (line.startsWith("committer ")) {
+      committer = parseSignature(line.substring(10));
+    }
+  }
+  if (!tree || !author || !committer) {
+    throw new Error("Invalid commit object: missing required fields");
+  }
+  return { sha: "", tree, parents, author, committer, message };
+}
+function annotatedTagTarget(content) {
+  const text = TEXT_DECODER2.decode(content);
+  const separator = text.indexOf(`
+
+`);
+  const header = separator === -1 ? text : text.slice(0, separator);
+  for (const line of header.split(`
+`)) {
+    if (!line.startsWith("object "))
+      continue;
+    const sha = line.slice("object ".length).trim();
+    return /^[0-9a-f]{40}$/u.test(sha) ? sha : null;
+  }
+  return null;
+}
+function parseSignature(raw) {
+  const emailEnd = raw.lastIndexOf(">");
+  if (emailEnd === -1)
+    throw new Error("Invalid signature: no email");
+  const emailStart = raw.lastIndexOf("<", emailEnd);
+  if (emailStart === -1)
+    throw new Error("Invalid signature: no email start");
+  const name = raw.substring(0, emailStart).trim();
+  const email = raw.substring(emailStart + 1, emailEnd);
+  const rest = raw.substring(emailEnd + 1).trim().split(" ");
+  const timestamp = parseInt(rest[0], 10);
+  const tzOffset = rest[1] || "+0000";
+  return { name, email, timestamp, tzOffset };
+}
+
+// src/git/pack-index.ts
+var MAGIC = 1481197396;
+var VERSION = 1;
+var HEADER_WORDS = 8;
+var CHECKSUM_BYTES = 20;
+var NONE = 4294967295;
+var ORDINAL = 1073741823;
+var DIRECTORY = 1073741824;
+var COPY = 2147483648;
+var MIN_COPY = 3;
+var RESYNC = 32;
+var MALFORMED = 128;
+var TYPE = 127;
+var ABSENT = 65535;
+var LOOSE = 65534;
+var HELD = 65533;
+var MAX_PACKS = 65520;
+function grown(array, length) {
+  const next = new array.constructor(length);
+  next.set(array);
+  return next;
+}
+function wordAt(bytes, at) {
+  return (bytes[at] << 24 | bytes[at + 1] << 16 | bytes[at + 2] << 8 | bytes[at + 3]) >>> 0;
+}
+function isStoredTree(content) {
+  try {
+    decodeStoredTree(content);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+class PackIndex {
+  packs = [];
+  retired = [];
+  #count = 0;
+  #ids = new Uint32Array(0);
+  #offsets = new Uint32Array(0);
+  #lengths = new Uint32Array(0);
+  #sizes = new Uint32Array(0);
+  #bases = new Uint32Array(0);
+  #starts = new Uint32Array(0);
+  #packNumbers = new Uint16Array(0);
+  #types = new Uint8Array(0);
+  #depths = new Uint8Array(0);
+  #references = new Uint32Array(0);
+  #referencesLength = 0;
+  #factors = crypto.getRandomValues(new Uint32Array(5)).map((n) => n | 1);
+  #slots = new Uint32Array(0);
+  #shift = 32;
+  constructor(capacity = 1024) {
+    this.#resize(capacity);
+  }
+  get count() {
+    return this.#count;
+  }
+  #resize(capacity) {
+    this.#ids = grown(this.#ids, capacity * 5);
+    this.#offsets = grown(this.#offsets, capacity);
+    this.#lengths = grown(this.#lengths, capacity);
+    this.#sizes = grown(this.#sizes, capacity);
+    this.#bases = grown(this.#bases, capacity);
+    this.#starts = grown(this.#starts, capacity);
+    this.#packNumbers = grown(this.#packNumbers, capacity);
+    this.#types = grown(this.#types, capacity);
+    this.#depths = grown(this.#depths, capacity);
+    let bits = 4;
+    while (2 ** bits < capacity * 2)
+      bits += 1;
+    this.#slots = new Uint32Array(2 ** bits);
+    this.#shift = 32 - bits;
+    const ids = this.#ids;
+    for (let ordinal = 0, at = 0;ordinal < this.#count; ordinal++, at += 5) {
+      const slot = this.#probe(ids[at], ids[at + 1], ids[at + 2], ids[at + 3], ids[at + 4]);
+      this.#slots[slot] = ordinal + 1;
+    }
+  }
+  #probe(a, b, c, d, e) {
+    const slots = this.#slots;
+    const ids = this.#ids;
+    const factors = this.#factors;
+    const mask = slots.length - 1;
+    let slot = Math.imul(a, factors[0]) + Math.imul(b, factors[1]) + Math.imul(c, factors[2]) + Math.imul(d, factors[3]) + Math.imul(e, factors[4]) >>> 0 >>> this.#shift;
+    for (;; ) {
+      const found = slots[slot];
+      if (found === 0)
+        return slot;
+      const at = (found - 1) * 5;
+      if (ids[at] === a && ids[at + 1] === b && ids[at + 2] === c && ids[at + 3] === d && ids[at + 4] === e) {
+        return slot;
+      }
+      slot = slot + 1 & mask;
+    }
+  }
+  #internWords(a, b, c, d, e, type) {
+    let slot = this.#probe(a, b, c, d, e);
+    const found = this.#slots[slot];
+    if (found !== 0)
+      return found - 1;
+    const ordinal = this.#count;
+    if (ordinal >= MAX_INDEXED_OBJECTS) {
+      throw new GitResourceLimitError(`repository exceeds the ${MAX_INDEXED_OBJECTS}-object limit`);
+    }
+    if (ordinal >= this.#types.length) {
+      this.#resize(ordinal * 2);
+      slot = this.#probe(a, b, c, d, e);
+    }
+    const at = ordinal * 5;
+    this.#ids[at] = a;
+    this.#ids[at + 1] = b;
+    this.#ids[at + 2] = c;
+    this.#ids[at + 3] = d;
+    this.#ids[at + 4] = e;
+    this.#bases[ordinal] = NONE;
+    this.#starts[ordinal] = NONE;
+    this.#packNumbers[ordinal] = ABSENT;
+    this.#types[ordinal] = type;
+    this.#count = ordinal + 1;
+    this.#slots[slot] = ordinal + 1;
+    return ordinal;
+  }
+  intern(bytes, offset = 0, type = 0) {
+    return this.#internWords(wordAt(bytes, offset), wordAt(bytes, offset + 4), wordAt(bytes, offset + 8), wordAt(bytes, offset + 12), wordAt(bytes, offset + 16), type);
+  }
+  internId(id, type = 0) {
+    return this.intern(hexToBytes(id), 0, type);
+  }
+  ordinal(id) {
+    const word = (i) => Number.parseInt(id.slice(i * 8, i * 8 + 8), 16);
+    const slot = this.#probe(word(0), word(1), word(2), word(3), word(4));
+    return this.#slots[slot] - 1;
+  }
+  id(ordinal) {
+    let id = "";
+    for (let i = ordinal * 5;i < ordinal * 5 + 5; i++) {
+      id += this.#ids[i].toString(16).padStart(8, "0");
+    }
+    return id;
+  }
+  isStored(ordinal) {
+    return this.#packNumbers[ordinal] < MAX_PACKS;
+  }
+  isAvailable(ordinal) {
+    return ordinal >= 0 && this.#packNumbers[ordinal] !== ABSENT;
+  }
+  isHeld(ordinal) {
+    return this.#packNumbers[ordinal] === HELD;
+  }
+  typeNumber(ordinal) {
+    return this.#types[ordinal] & TYPE;
+  }
+  type(ordinal) {
+    return numberToGitType(this.typeNumber(ordinal));
+  }
+  isMalformed(ordinal) {
+    return (this.#types[ordinal] & MALFORMED) !== 0;
+  }
+  objectSize(ordinal) {
+    return this.#sizes[ordinal];
+  }
+  pack(ordinal) {
+    return this.#packNumbers[ordinal];
+  }
+  offset(ordinal) {
+    return this.#offsets[ordinal];
+  }
+  length(ordinal) {
+    return this.#lengths[ordinal];
+  }
+  base(ordinal) {
+    const base = this.#bases[ordinal];
+    return base === NONE ? -1 : base;
+  }
+  depth(ordinal) {
+    return this.#depths[ordinal];
+  }
+  describe(ordinal, type, content, base = -1) {
+    let problem = null;
+    let malformed = false;
+    let references = null;
+    if (type === "commit") {
+      try {
+        references = this.#commitReferences(content);
+      } catch (error) {
+        problem = error;
+        malformed = true;
+      }
+    } else if (type === "tree") {
+      references = this.#canonicalTreeReferences(content);
+      if (!references) {
+        try {
+          assertCanonicalTree(content);
+        } catch (error) {
+          problem = error;
+          malformed = !isStoredTree(content);
+        }
+        references = this.#treeReferences(content);
+      }
+    } else if (type === "tag") {
+      const target = annotatedTagTarget(content);
+      if (target)
+        references = Uint32Array.of(this.internId(target));
+      else {
+        problem = new Error("annotated tag has an invalid target");
+        malformed = true;
+      }
+    }
+    this.#types[ordinal] = gitTypeToNumber(type) | (malformed ? MALFORMED : 0);
+    this.#sizes[ordinal] = content.byteLength;
+    this.#bases[ordinal] = base < 0 ? NONE : base;
+    this.#depths[ordinal] = base < 0 ? 0 : Math.min(255, this.#depths[base] + 1);
+    this.#packNumbers[ordinal] = HELD;
+    this.#starts[ordinal] = NONE;
+    if (references && references.length > 0) {
+      this.#setReferences(ordinal, references, type === "tree" ? base : -1);
+    }
+    return problem;
+  }
+  releaseLoose(ordinal) {
+    this.#packNumbers[ordinal] = LOOSE;
+  }
+  addPack(pack) {
+    if (this.packs.length >= MAX_PACKS) {
+      throw new GitResourceLimitError("repository has too many packs");
+    }
+    return this.packs.push(pack) - 1;
+  }
+  place(ordinal, pack, offset, length) {
+    this.#packNumbers[ordinal] = pack;
+    this.#offsets[ordinal] = offset;
+    this.#lengths[ordinal] = length;
+  }
+  #commitReferences(content) {
+    const commit = decodeCommit(content);
+    const ids = [commit.tree, ...commit.parents];
+    if (!ids.every((id) => /^[0-9a-f]{40}$/u.test(id))) {
+      throw new Error("invalid commit object");
+    }
+    return Uint32Array.from(ids, (id, i) => this.internId(id, i === 0 ? PACK_OBJ.TREE : PACK_OBJ.COMMIT));
+  }
+  #canonicalTreeReferences(content) {
+    const found = new Uint32Array(Math.ceil(content.length / 28));
+    let length = 0;
+    const canonical = scanCanonicalTree(content, (directory, bytes, offset) => {
+      found[length++] = directory ? this.intern(bytes, offset, PACK_OBJ.TREE) | DIRECTORY : this.intern(bytes, offset, PACK_OBJ.BLOB);
+    });
+    return canonical ? found.subarray(0, length) : null;
+  }
+  #treeReferences(content) {
+    const found = [];
+    for (const entry of decodeTree(content)) {
+      if (entry.mode === "160000")
+        continue;
+      const id = hexToBytes(entry.sha);
+      found.push(entry.mode === "040000" ? (this.intern(id, 0, PACK_OBJ.TREE) | DIRECTORY) >>> 0 : this.intern(id, 0, PACK_OBJ.BLOB));
+    }
+    return Uint32Array.from(found);
+  }
+  #setReferences(ordinal, list, base) {
+    let words = list;
+    if (base >= 0 && list.length > MIN_COPY) {
+      const from = [];
+      this.#visit(base, 0, NONE, (target, directory) => {
+        from.push(directory ? (target | DIRECTORY) >>> 0 : target);
+      });
+      const packed = [];
+      let i = 0;
+      let j = 0;
+      const limit = list.length / 2;
+      while (i < list.length && packed.length < limit) {
+        let run = 0;
+        while (i + run < list.length && list[i + run] === from[j + run])
+          run += 1;
+        if (run >= MIN_COPY)
+          packed.push((COPY | run) >>> 0, j);
+        else
+          for (let k = 0;k < run; k++)
+            packed.push(list[i + k]);
+        i += run;
+        j += run;
+        if (i >= list.length)
+          break;
+        let gone = 0;
+        let added = 1;
+        let changed = 1;
+        for (let k = 1;k <= RESYNC; k++) {
+          if (list[i] === from[j + k]) {
+            gone = k;
+            added = 0;
+            changed = 0;
+            break;
+          }
+          if (i + k >= list.length)
+            continue;
+          if (list[i + k] === from[j]) {
+            added = k;
+            changed = 0;
+            break;
+          }
+          if (list[i + k] === from[j + k]) {
+            added = k;
+            changed = k;
+            break;
+          }
+        }
+        for (let k = 0;k < added; k++)
+          packed.push(list[i + k]);
+        i += added;
+        j += gone + changed;
+      }
+      if (i >= list.length && packed.length < limit) {
+        words = Uint32Array.from(packed);
+      }
+    }
+    const start = this.#referencesLength;
+    const end = start + 1 + words.length;
+    if (end > this.#references.length) {
+      this.#references = grown(this.#references, Math.max(1024, end * 2));
+    }
+    this.#references[start] = words === list ? words.length : (COPY | words.length) >>> 0;
+    this.#references.set(words, start + 1);
+    this.#referencesLength = end;
+    this.#starts[ordinal] = start;
+  }
+  #visit(ordinal, from, to, visit, skip) {
+    const start = this.#starts[ordinal];
+    if (start === NONE)
+      return;
+    const words = this.#references;
+    const first = start + 1;
+    if (words[start] < COPY) {
+      const last = first + Math.min(to, words[start]);
+      for (let at = first + from;at < last; at++) {
+        visit(words[at] & ORDINAL, words[at] >= DIRECTORY);
+      }
+      return;
+    }
+    const end = first + (words[start] - COPY);
+    let position = 0;
+    for (let at = first;at < end && position < to; at++) {
+      const word = words[at];
+      if (word < COPY) {
+        if (position >= from)
+          visit(word & ORDINAL, word >= DIRECTORY);
+        position += 1;
+        continue;
+      }
+      const run = word - COPY;
+      at += 1;
+      const base = this.#bases[ordinal];
+      const low = Math.max(from, position);
+      const high = Math.min(to, position + run);
+      if (low < high && !skip?.(base)) {
+        const shift = words[at] - position;
+        this.#visit(base, low + shift, high + shift, visit, skip);
+      }
+      position += run;
+    }
+  }
+  forEachReference(ordinal, visit, skip) {
+    this.#visit(ordinal, 0, NONE, visit, skip);
+  }
+  parents(commit) {
+    const references = [];
+    this.forEachReference(commit, (target) => references.push(target));
+    return references.slice(1);
+  }
+  #translate(source, ordinal) {
+    const at = ordinal * 5;
+    const ids = source.#ids;
+    return this.#internWords(ids[at], ids[at + 1], ids[at + 2], ids[at + 3], ids[at + 4], source.#types[ordinal] & TYPE);
+  }
+  copyFrom(source, ordinal, delta) {
+    const target = this.#translate(source, ordinal);
+    const base = delta ? source.base(ordinal) : -1;
+    this.#types[target] = source.#types[ordinal];
+    this.#sizes[target] = source.#sizes[ordinal];
+    this.#packNumbers[target] = HELD;
+    this.#bases[target] = base < 0 ? NONE : this.#translate(source, base);
+    this.#depths[target] = base < 0 ? 0 : Math.min(255, this.#depths[this.#bases[target]] + 1);
+    this.#starts[target] = NONE;
+    const references = [];
+    source.forEachReference(ordinal, (child, directory) => {
+      const mine = this.#translate(source, child);
+      references.push(directory ? (mine | DIRECTORY) >>> 0 : mine);
+    });
+    if (references.length > 0) {
+      const tree = source.typeNumber(ordinal) === PACK_OBJ.TREE;
+      this.#setReferences(target, Uint32Array.from(references), tree && base >= 0 ? this.#bases[target] : -1);
+    }
+    return target;
+  }
+  adopt(source, numbers) {
+    const added = new Map;
+    for (const number of numbers) {
+      added.set(number, this.addPack(source.packs[number]));
+    }
+    const visit = (ordinal) => {
+      const pending = [];
+      for (let next = ordinal;next >= 0 && numbers.has(source.pack(next)) && !this.isStored(this.#translate(source, next)); next = source.base(next))
+        pending.push(next);
+      while (pending.length > 0) {
+        const next = pending.pop();
+        const target = this.copyFrom(source, next, true);
+        this.place(target, added.get(source.pack(next)), source.offset(next), source.length(next));
+      }
+    };
+    for (let ordinal = 0;ordinal < source.count; ordinal++)
+      visit(ordinal);
+    return new Set(added.values());
+  }
+  objectsByPack(include) {
+    const result = new Map;
+    for (let ordinal = 0;ordinal < this.#count; ordinal++) {
+      if (!this.isStored(ordinal) || !include(ordinal))
+        continue;
+      const number = this.#packNumbers[ordinal];
+      const list = result.get(number);
+      if (list)
+        list.push(ordinal);
+      else
+        result.set(number, [ordinal]);
+    }
+    for (const list of result.values()) {
+      list.sort((a, b) => this.#offsets[a] - this.#offsets[b]);
+    }
+    return new Map([...result].sort(([a], [b]) => a - b));
+  }
+  async serialize() {
+    const count = this.#count;
+    const numbers = new Uint16Array(this.packs.length).fill(ABSENT);
+    const packs = [];
+    for (let ordinal = 0;ordinal < count; ordinal++) {
+      const number = this.#packNumbers[ordinal];
+      if (number === HELD)
+        throw new Error("pack index has unwritten objects");
+      if (number >= MAX_PACKS || numbers[number] !== ABSENT)
+        continue;
+      numbers[number] = packs.push(this.packs[number]) - 1;
+    }
+    const metadata = new TextEncoder().encode(JSON.stringify({ packs, retired: this.retired }));
+    const words = HEADER_WORDS + count * 10 + this.#referencesLength;
+    const size = words * 4 + count * 4 + metadata.length + CHECKSUM_BYTES;
+    const file = new Uint8Array(size);
+    const wide = new Uint32Array(file.buffer, 0, words);
+    wide.set([MAGIC, VERSION, count, this.#referencesLength, metadata.length]);
+    let at = HEADER_WORDS;
+    wide.set(this.#ids.subarray(0, count * 5), at);
+    at += count * 5;
+    for (const column of [
+      this.#offsets,
+      this.#lengths,
+      this.#sizes,
+      this.#bases,
+      this.#starts
+    ]) {
+      wide.set(column.subarray(0, count), at);
+      at += count;
+    }
+    wide.set(this.#references.subarray(0, this.#referencesLength), at);
+    const narrow = new Uint16Array(file.buffer, words * 4, count);
+    for (let ordinal = 0;ordinal < count; ordinal++) {
+      const number = this.#packNumbers[ordinal];
+      narrow[ordinal] = number >= MAX_PACKS ? ABSENT : numbers[number];
+    }
+    let byte = words * 4 + count * 2;
+    file.set(this.#types.subarray(0, count), byte);
+    file.set(this.#depths.subarray(0, count), byte += count);
+    file.set(metadata, byte += count);
+    const checksum = await sha1(file.subarray(0, size - CHECKSUM_BYTES));
+    file.set(hexToBytes(checksum), size - CHECKSUM_BYTES);
+    return file;
+  }
+  static async parse(file) {
+    const body = file.byteLength - CHECKSUM_BYTES;
+    if (body < HEADER_WORDS * 4)
+      throw new Error("pack index is truncated");
+    if (file.byteOffset % 4 !== 0)
+      file = file.slice();
+    const header = new Uint32Array(file.buffer, file.byteOffset, HEADER_WORDS);
+    const [magic, version, count, references, metadataLength] = header;
+    if (magic !== MAGIC)
+      throw new Error("not a pack index");
+    if (version !== VERSION) {
+      throw new Error(`pack index version ${version} needs a newer version of this service`);
+    }
+    const words = HEADER_WORDS + count * 10 + references;
+    if (words * 4 + count * 4 + metadataLength !== body || await sha1(file.subarray(0, body)) !== bytesToHex(file.subarray(body))) {
+      throw new Error("pack index is damaged");
+    }
+    const index = new PackIndex(0);
+    index.#count = count;
+    const wide = new Uint32Array(file.buffer, file.byteOffset, words);
+    let at = HEADER_WORDS + count * 5;
+    const column = () => wide.subarray(at, at += count);
+    index.#ids = wide.subarray(HEADER_WORDS, at);
+    index.#offsets = column();
+    index.#lengths = column();
+    index.#sizes = column();
+    index.#bases = column();
+    index.#starts = column();
+    index.#references = wide.slice(at, at + references);
+    index.#referencesLength = references;
+    let byte = file.byteOffset + words * 4;
+    index.#packNumbers = new Uint16Array(file.buffer, byte, count);
+    index.#types = new Uint8Array(file.buffer, byte += count * 2, count);
+    index.#depths = new Uint8Array(file.buffer, byte += count, count);
+    const metadata = JSON.parse(new TextDecoder().decode(new Uint8Array(file.buffer, byte + count, metadataLength)));
+    index.packs = metadata.packs;
+    index.retired = metadata.retired;
+    index.#resize(count + Math.max(1024, count >> 3));
+    return index;
+  }
 }
 
 // src/git/pack-reader.ts
@@ -968,15 +1629,7 @@ var BASE_TYPE_BY_NUMBER = {
   [OBJ_BLOB]: "blob",
   [OBJ_TAG]: "tag"
 };
-var ALL_TYPES = ["blob", "tree", "commit", "tag"];
-var TEXT_DECODER2 = new TextDecoder;
-function bytesToHexLocal(bytes) {
-  let out = "";
-  for (let i = 0;i < bytes.length; i++) {
-    out += bytes[i].toString(16).padStart(2, "0");
-  }
-  return out;
-}
+var TEXT_DECODER3 = new TextDecoder;
 function readObjectHeader(pack, offset) {
   if (offset >= pack.length) {
     throw new Error("pack: truncated object header");
@@ -1076,8 +1729,14 @@ function applyDelta(base, delta, maxTargetBytes = MAX_GIT_OBJECT_BYTES) {
       if (outPos + copySize > targetSize) {
         throw new Error("delta: copy overflows target");
       }
-      out.set(base.subarray(copyOffset, copyOffset + copySize), outPos);
-      outPos += copySize;
+      if (copySize > 256) {
+        out.set(base.subarray(copyOffset, copyOffset + copySize), outPos);
+        outPos += copySize;
+      } else {
+        for (const end = copyOffset + copySize;copyOffset < end; ) {
+          out[outPos++] = base[copyOffset++];
+        }
+      }
     } else if (op !== 0) {
       if (p + op > delta.length)
         throw new Error("delta: truncated insert op");
@@ -1109,318 +1768,1311 @@ function validateHeader(pack) {
   }
   return view.getUint32(8, false);
 }
-async function typeOfExternalBase(content, sha) {
-  for (const type of ALL_TYPES) {
-    if (await hashObject(type, content) === sha)
-      return type;
-  }
-  throw new Error(`pack: external base content does not match sha ${sha}`);
-}
-async function readPack(pack, opts) {
-  if (pack.byteLength > MAX_PACK_BYTES) {
-    throw new GitResourceLimitError(`pack: input exceeds the ${MAX_PACK_BYTES}-byte limit`);
-  }
-  const count = validateHeader(pack);
-  if (count > MAX_PACK_OBJECTS) {
-    throw new GitResourceLimitError(`pack: object count exceeds the ${MAX_PACK_OBJECTS}-entry limit`);
-  }
-  const entries = [];
-  const byOffset = new Map;
-  let cursor = 12;
-  let inflatedBytes = 0;
-  for (let i = 0;i < count; i++) {
-    const start = cursor;
-    const { typeNum, size, next } = readObjectHeader(pack, cursor);
-    cursor = next;
-    if (size > MAX_GIT_OBJECT_BYTES) {
-      throw new GitResourceLimitError(`pack: object exceeds the ${MAX_GIT_OBJECT_BYTES}-byte limit`);
+
+class PackReader {
+  count;
+  #pack;
+  #types;
+  #sizes;
+  #starts;
+  #ends;
+  #baseEntries;
+  #depths;
+  #ids;
+  #hasher = new ObjectHasher;
+  #externalBases = new Map;
+  #cache = new ByteCache(PACK_READER_CACHE_BYTES);
+  #externalContents = new ByteCache(PACK_READER_CACHE_BYTES / 2);
+  #restoredBytes = 0;
+  #readExternalBase = async () => null;
+  constructor(pack) {
+    if (pack.byteLength > MAX_PACK_BYTES) {
+      throw new GitResourceLimitError(`pack: input exceeds the ${MAX_PACK_BYTES}-byte limit`);
     }
-    if (inflatedBytes > MAX_PACK_INFLATED_BYTES - size) {
-      throw new GitResourceLimitError(`pack: inflated payloads exceed the ${MAX_PACK_INFLATED_BYTES}-byte limit`);
+    this.count = validateHeader(pack);
+    if (this.count > MAX_PACK_OBJECTS) {
+      throw new GitResourceLimitError(`pack: object count exceeds the ${MAX_PACK_OBJECTS}-entry limit`);
     }
-    let baseOffset = -1;
-    let baseSha = "";
-    if (typeNum === OBJ_OFS_DELTA) {
-      const off = readOffsetVarint(pack, cursor);
-      cursor = off.next;
-      baseOffset = start - off.value;
-      if (baseOffset < 12 || baseOffset >= start) {
-        throw new Error("pack: ofs-delta base offset out of range");
+    this.#pack = pack;
+    this.#types = new Uint8Array(this.count);
+    this.#sizes = new Uint32Array(this.count);
+    this.#starts = new Uint32Array(this.count);
+    this.#ends = new Uint32Array(this.count);
+    this.#baseEntries = new Int32Array(this.count).fill(-1);
+    this.#depths = new Uint8Array(this.count);
+    this.#ids = new Uint8Array(this.count * 20);
+  }
+  compressed(entry) {
+    return {
+      bytes: this.#pack.subarray(this.#starts[entry], this.#ends[entry]),
+      size: this.#sizes[entry]
+    };
+  }
+  async content(entry) {
+    const deltas = [];
+    let current = entry;
+    let content;
+    for (;; ) {
+      const cached = this.#cache.get(current);
+      if (cached) {
+        content = cached;
+        break;
       }
-    } else if (typeNum === OBJ_REF_DELTA) {
-      if (cursor + 20 > pack.length) {
-        throw new Error("pack: truncated ref-delta base id");
+      const type = this.#types[current];
+      if (type !== OBJ_OFS_DELTA && type !== OBJ_REF_DELTA) {
+        content = this.#payload(current);
+        break;
       }
-      baseSha = bytesToHexLocal(pack.subarray(cursor, cursor + 20));
-      cursor += 20;
-    } else if (BASE_TYPE_BY_NUMBER[typeNum] === undefined) {
-      throw new Error(`pack: unknown object type ${typeNum}`);
+      deltas.push(current);
+      const base = this.#baseEntries[current];
+      if (base >= 0) {
+        current = base;
+        continue;
+      }
+      const id = this.#externalBases.get(current);
+      content = (await this.#requireExternal(id)).content;
+      break;
     }
-    if (typeNum === OBJ_TAG && size > MAX_TAG_OBJECT_BYTES) {
-      throw new GitResourceLimitError(`pack: tag object exceeds the ${MAX_TAG_OBJECT_BYTES}-byte limit`);
+    while (deltas.length > 0) {
+      content = this.#applyEntry(deltas.pop(), content);
     }
-    const { output, bytesConsumed } = inflateZlibAt(pack, cursor, size);
-    if (output.length !== size) {
-      throw new Error(`pack: inflated size ${output.length} != header size ${size}`);
-    }
-    inflatedBytes += output.length;
-    cursor += bytesConsumed;
-    byOffset.set(start, entries.length);
-    entries.push({ start, typeNum, payload: output, baseOffset, baseSha });
+    this.#cache.set(entry, content, content.byteLength);
+    return content;
   }
-  if (cursor + 20 > pack.length) {
-    throw new Error("pack: truncated trailer");
-  }
-  if (cursor + 20 !== pack.length) {
-    throw new Error("pack: trailing bytes after checksum");
-  }
-  const expectedChecksum = bytesToHex(pack.subarray(cursor, cursor + 20));
-  const actualChecksum = await sha1(pack.subarray(0, cursor));
-  if (expectedChecksum !== actualChecksum) {
-    throw new Error("pack: checksum mismatch");
-  }
-  const resolved = new Array(entries.length);
-  const resolving = new Uint8Array(entries.length);
-  const resolvedDepth = new Uint8Array(entries.length);
-  const shaToIndex = new Map;
-  const externalCache = new Map;
-  let retainedBytes = inflatedBytes;
-  function accountRetained(type, content) {
-    if (content.byteLength > MAX_GIT_OBJECT_BYTES) {
-      throw new GitResourceLimitError(`pack: materialized object exceeds the ${MAX_GIT_OBJECT_BYTES}-byte limit`);
+  async read(visit, options = {}) {
+    if (options.externalBase)
+      this.#readExternalBase = options.externalBase;
+    const typeOf = new Array(this.count);
+    const firstDelta = new Int32Array(this.count).fill(-1);
+    const nextDelta = new Int32Array(this.count).fill(-1);
+    const waiting = new Map;
+    const entryByOffset = new Map;
+    const settle = async (entry, type, content, base) => {
+      assertObjectSize(type, content.byteLength);
+      typeOf[entry] = type;
+      const id = await this.#hasher.id(type, content);
+      this.#ids.set(id, entry * 20);
+      this.#cache.set(entry, content, content.byteLength);
+      await visit({ entry, type, content, id, base });
+    };
+    let cursor = 12;
+    for (let entry = 0;entry < this.count; entry++) {
+      const start = cursor;
+      const header = readObjectHeader(this.#pack, cursor);
+      const { typeNum, size } = header;
+      cursor = header.next;
+      assertObjectSize(BASE_TYPE_BY_NUMBER[typeNum], size);
+      if (typeNum === OBJ_OFS_DELTA) {
+        const distance = readOffsetVarint(this.#pack, cursor);
+        cursor = distance.next;
+        const base = entryByOffset.get(start - distance.value);
+        if (base === undefined) {
+          throw new Error("pack: ofs-delta base offset not found");
+        }
+        this.#baseEntries[entry] = base;
+        nextDelta[entry] = firstDelta[base];
+        firstDelta[base] = entry;
+      } else if (typeNum === OBJ_REF_DELTA) {
+        if (cursor + 20 > this.#pack.length) {
+          throw new Error("pack: truncated ref-delta base id");
+        }
+        const id = bytesToHex(this.#pack.subarray(cursor, cursor + 20));
+        cursor += 20;
+        const others = waiting.get(id);
+        if (others)
+          others.push(entry);
+        else
+          waiting.set(id, [entry]);
+      } else if (BASE_TYPE_BY_NUMBER[typeNum] === undefined) {
+        throw new Error(`pack: unknown object type ${typeNum}`);
+      }
+      this.#types[entry] = typeNum;
+      this.#sizes[entry] = size;
+      this.#starts[entry] = cursor;
+      entryByOffset.set(start, entry);
+      const { output, bytesConsumed } = inflateZlibAt(this.#pack, cursor, size);
+      if (output.length !== size) {
+        throw new Error(`pack: inflated size ${output.length} != header size ${size}`);
+      }
+      this.#spend(size);
+      cursor += bytesConsumed;
+      this.#ends[entry] = cursor;
+      if (bytesConsumed > MAX_GIT_COMPRESSED_OBJECT_BYTES) {
+        throw new GitResourceLimitError(`pack: stored object exceeds the ${MAX_GIT_COMPRESSED_OBJECT_BYTES}-byte limit`);
+      }
+      const type = BASE_TYPE_BY_NUMBER[typeNum];
+      if (type)
+        await settle(entry, type, output, null);
+      else
+        this.#cache.set(-1 - entry, output, output.byteLength);
     }
-    if (type === "tag" && content.byteLength > MAX_TAG_OBJECT_BYTES) {
-      throw new GitResourceLimitError(`pack: tag object exceeds the ${MAX_TAG_OBJECT_BYTES}-byte limit`);
+    if (cursor + 20 > this.#pack.length) {
+      throw new Error("pack: truncated trailer");
     }
-    if (retainedBytes > MAX_PACK_INFLATED_BYTES - content.byteLength) {
-      throw new GitResourceLimitError(`pack: retained objects exceed the ${MAX_PACK_INFLATED_BYTES}-byte limit`);
+    if (cursor + 20 !== this.#pack.length) {
+      throw new Error("pack: trailing bytes after checksum");
     }
-    retainedBytes += content.byteLength;
+    const expected = bytesToHex(this.#pack.subarray(cursor));
+    if (expected !== await sha1(this.#pack.subarray(0, cursor))) {
+      throw new Error("pack: checksum mismatch");
+    }
+    const ready = [];
+    const release = (entry) => {
+      for (let delta = firstDelta[entry];delta >= 0; delta = nextDelta[delta]) {
+        ready.push(delta);
+      }
+      if (waiting.size === 0)
+        return;
+      const id = bytesToHex(this.#ids.subarray(entry * 20, entry * 20 + 20));
+      for (const delta of waiting.get(id) ?? []) {
+        this.#baseEntries[delta] = entry;
+        ready.push(delta);
+      }
+      waiting.delete(id);
+    };
+    const restoreReady = async () => {
+      while (ready.length > 0) {
+        const entry = ready.pop();
+        const baseEntry = this.#baseEntries[entry];
+        const depth = baseEntry >= 0 ? this.#depths[baseEntry] + 1 : 1;
+        if (depth > MAX_DELTA_DEPTH) {
+          throw new GitResourceLimitError(`pack: delta chain exceeds the ${MAX_DELTA_DEPTH}-object depth limit`);
+        }
+        this.#depths[entry] = depth;
+        if (baseEntry >= 0) {
+          const content = this.#applyEntry(entry, await this.content(baseEntry));
+          const type = typeOf[baseEntry];
+          await settle(entry, type, content, { entry: baseEntry });
+        } else {
+          const id = this.#externalBases.get(entry);
+          const base = await this.#requireExternal(id);
+          const content = this.#applyEntry(entry, base.content);
+          await settle(entry, base.type, content, { id });
+        }
+        release(entry);
+      }
+    };
+    for (let entry = 0;entry < this.count; entry++) {
+      if (BASE_TYPE_BY_NUMBER[this.#types[entry]] === undefined)
+        continue;
+      release(entry);
+      await restoreReady();
+    }
+    let outside = [...waiting.keys()];
+    if (outside.length > 1 && options.orderBases) {
+      outside = await options.orderBases(outside);
+    }
+    for (let progress = true;progress && waiting.size > 0; ) {
+      progress = false;
+      for (const id of outside) {
+        const deltas = waiting.get(id);
+        if (!deltas || !await this.#external(id))
+          continue;
+        waiting.delete(id);
+        progress = true;
+        for (const delta of deltas) {
+          this.#externalBases.set(delta, id);
+          ready.push(delta);
+        }
+        await restoreReady();
+      }
+    }
+    for (const id of waiting.keys()) {
+      throw new Error(`pack: ref-delta base ${id} could not be resolved`);
+    }
   }
-  for (let i = 0;i < entries.length; i++) {
-    const e = entries[i];
-    const baseType = BASE_TYPE_BY_NUMBER[e.typeNum];
-    if (baseType !== undefined) {
-      const sha = await hashObject(baseType, e.payload);
-      if (!shaToIndex.has(sha))
-        shaToIndex.set(sha, i);
+  #spend(bytes) {
+    this.#restoredBytes += bytes;
+    if (this.#restoredBytes > MAX_PACK_RESTORED_BYTES) {
+      throw new GitResourceLimitError(`pack: restored objects exceed the ${MAX_PACK_RESTORED_BYTES}-byte limit`);
     }
   }
-  async function resolveExternal(sha) {
-    const cached = externalCache.get(sha);
+  #payload(entry) {
+    const size = this.#sizes[entry];
+    this.#spend(size);
+    return inflateZlibAt(this.#pack, this.#starts[entry], size).output;
+  }
+  #applyEntry(entry, base) {
+    const delta = this.#cache.get(-1 - entry) ?? this.#payload(entry);
+    const room = MAX_PACK_WORKING_BYTES - this.#pack.byteLength - base.byteLength;
+    const content = applyDelta(base, delta, Math.max(0, Math.min(MAX_GIT_OBJECT_BYTES, room)));
+    this.#spend(content.byteLength);
+    return content;
+  }
+  async#external(id) {
+    const cached = this.#externalContents.get(id);
     if (cached)
       return cached;
-    const fetchBase = opts?.resolveExternalBase;
-    if (!fetchBase) {
-      throw new Error(`pack: ref-delta base ${sha} not in pack (no resolver)`);
-    }
-    const content = await fetchBase(sha);
-    if (!content) {
-      throw new Error(`pack: ref-delta base ${sha} could not be resolved`);
-    }
-    const type = await typeOfExternalBase(content, sha);
-    accountRetained(type, content);
-    const obj = { type, content };
-    externalCache.set(sha, obj);
-    return obj;
+    const base = await this.#readExternalBase(id);
+    if (base)
+      this.#externalContents.set(id, base, base.content.byteLength);
+    return base;
   }
-  async function resolveEntry(index) {
-    const existing = resolved[index];
-    if (existing)
-      return existing;
-    if (resolving[index]) {
-      throw new Error("pack: delta base cycle detected");
-    }
-    resolving[index] = 1;
-    const e = entries[index];
-    let result;
-    let depth = 0;
-    const baseType = BASE_TYPE_BY_NUMBER[e.typeNum];
-    if (baseType !== undefined) {
-      result = { type: baseType, content: e.payload };
-    } else if (e.typeNum === OBJ_OFS_DELTA) {
-      const baseIndex = byOffset.get(e.baseOffset);
-      if (baseIndex === undefined) {
-        throw new Error("pack: ofs-delta base offset not found");
-      }
-      const base = await resolveEntry(baseIndex);
-      depth = resolvedDepth[baseIndex] + 1;
-      if (depth > MAX_DELTA_DEPTH) {
-        throw new GitResourceLimitError(`pack: delta chain exceeds the ${MAX_DELTA_DEPTH}-object depth limit`);
-      }
-      result = {
-        type: base.type,
-        content: applyDelta(base.content, e.payload, base.type === "tag" ? MAX_TAG_OBJECT_BYTES : MAX_GIT_OBJECT_BYTES)
-      };
-    } else {
-      const baseIndex = shaToIndex.get(e.baseSha);
-      const base = baseIndex !== undefined && baseIndex !== index ? await resolveEntry(baseIndex) : await resolveExternal(e.baseSha);
-      depth = baseIndex !== undefined && baseIndex !== index ? resolvedDepth[baseIndex] + 1 : 1;
-      if (depth > MAX_DELTA_DEPTH) {
-        throw new GitResourceLimitError(`pack: delta chain exceeds the ${MAX_DELTA_DEPTH}-object depth limit`);
-      }
-      result = {
-        type: base.type,
-        content: applyDelta(base.content, e.payload, base.type === "tag" ? MAX_TAG_OBJECT_BYTES : MAX_GIT_OBJECT_BYTES)
-      };
-    }
-    if (baseType === undefined) {
-      accountRetained(result.type, result.content);
-    }
-    resolving[index] = 0;
-    resolved[index] = result;
-    resolvedDepth[index] = depth;
-    const sha = await hashObject(result.type, result.content);
-    if (!shaToIndex.has(sha))
-      shaToIndex.set(sha, index);
-    return result;
+  async#requireExternal(id) {
+    const base = await this.#external(id);
+    if (!base)
+      throw new Error(`pack: ref-delta base ${id} could not be resolved`);
+    return base;
   }
-  const objects = [];
-  for (let i = 0;i < entries.length; i++) {
-    const obj = await resolveEntry(i);
-    const sha = await hashObject(obj.type, obj.content);
-    objects.push({ type: obj.type, content: obj.content, sha });
+}
+function assertObjectSize(type, size) {
+  if (size > MAX_GIT_OBJECT_BYTES) {
+    throw new GitResourceLimitError(`pack: object exceeds the ${MAX_GIT_OBJECT_BYTES}-byte limit`);
   }
-  return objects;
+  if (type === "tag" && size > MAX_TAG_OBJECT_BYTES) {
+    throw new GitResourceLimitError(`pack: tag object exceeds the ${MAX_TAG_OBJECT_BYTES}-byte limit`);
+  }
 }
 
-// src/git/pack-common.ts
-var TEXT_ENCODER2 = new TextEncoder;
-var TEXT_DECODER3 = new TextDecoder;
-var PACK_OBJ = {
-  COMMIT: 1,
-  TREE: 2,
-  BLOB: 3,
-  TAG: 4,
-  OFS_DELTA: 6,
-  REF_DELTA: 7
-};
-var TYPE_TO_NUMBER = {
-  commit: PACK_OBJ.COMMIT,
-  tree: PACK_OBJ.TREE,
-  blob: PACK_OBJ.BLOB,
-  tag: PACK_OBJ.TAG
-};
-var NUMBER_TO_TYPE = {
-  [PACK_OBJ.COMMIT]: "commit",
-  [PACK_OBJ.TREE]: "tree",
-  [PACK_OBJ.BLOB]: "blob",
-  [PACK_OBJ.TAG]: "tag"
-};
-function gitTypeToNumber(type) {
-  const n = TYPE_TO_NUMBER[type];
-  if (n === undefined)
-    throw new Error(`unknown git object type: ${type}`);
-  return n;
-}
-function encodePackObjectHeader(type, size) {
-  const bytes = [];
-  let b = type << 4 | size & 15;
-  size = Math.floor(size / 16);
-  while (size > 0) {
-    bytes.push(b | 128);
-    b = size & 127;
-    size = Math.floor(size / 128);
+// src/git/zlib.ts
+class GitObjectTooLargeError extends GitResourceLimitError {
+  maxBytes;
+  constructor(maxBytes) {
+    super(`Git object exceeds the ${maxBytes}-byte read limit`);
+    this.maxBytes = maxBytes;
+    this.name = "GitObjectTooLargeError";
   }
-  bytes.push(b);
-  return new Uint8Array(bytes);
 }
-var PKT_FLUSH = TEXT_ENCODER2.encode("0000");
-function toHex4(n) {
-  return n.toString(16).padStart(4, "0");
+var WRITE_BYTES = 1024 * 1024;
+async function writeAll(writable, data) {
+  const writer = writable.getWriter();
+  const bytes = data;
+  for (let offset = 0;offset < bytes.length; offset += WRITE_BYTES) {
+    await writer.write(bytes.subarray(offset, offset + WRITE_BYTES));
+  }
+  await writer.close();
 }
-function pktLine(payload) {
-  const len = payload.length + 4;
-  if (len > 65535)
-    throw new Error("pkt-line payload too large");
-  return concatBytes(TEXT_ENCODER2.encode(toHex4(len)), payload);
+async function deflate(data) {
+  const cs = new CompressionStream("deflate");
+  const write = writeAll(cs.writable, data);
+  const chunks = [];
+  const reader = cs.readable.getReader();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done)
+      break;
+    chunks.push(value);
+  }
+  await write;
+  return concatBytes(...chunks);
 }
-function pktLineString(text) {
-  return pktLine(TEXT_ENCODER2.encode(text));
-}
-function parsePktLines(data) {
-  const lines = [];
-  let offset = 0;
-  while (offset + 4 <= data.length) {
-    const hex = TEXT_DECODER3.decode(data.subarray(offset, offset + 4));
-    const len = parseInt(hex, 16);
-    if (Number.isNaN(len))
-      throw new Error(`invalid pkt-line length: ${hex}`);
-    if (len === 0 || len === 1 || len === 2) {
-      lines.push({ payload: null });
-      offset += 4;
-      continue;
+async function inflate(data, maxOutputBytes = MAX_GIT_RAW_OBJECT_BYTES) {
+  const ds = new DecompressionStream("deflate");
+  const write = writeAll(ds.writable, data);
+  const chunks = [];
+  let total = 0;
+  const reader = ds.readable.getReader();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done)
+      break;
+    total += value.byteLength;
+    if (total > maxOutputBytes) {
+      await reader.cancel();
+      await write.catch(() => {
+        return;
+      });
+      throw new GitObjectTooLargeError(maxOutputBytes);
     }
-    if (len < 4)
-      throw new Error(`invalid pkt-line length: ${len}`);
-    const end = offset + len;
-    if (end > data.length)
-      throw new Error("truncated pkt-line");
-    lines.push({ payload: data.subarray(offset + 4, end) });
-    offset = end;
+    chunks.push(value);
   }
-  return lines;
+  await write;
+  return concatBytes(...chunks);
+}
+
+// src/git/packed-objects.ts
+var PACK_PREFIX = "packs/";
+var INDEX_KEY = `${PACK_PREFIX}index`;
+var PACK_SUFFIX = ".pack";
+var MAX_INDEX_ATTEMPTS = 10;
+var MAX_INDEX_FAILURES = 3;
+var PARALLEL_LOOKUPS = 16;
+var CONTENT_CACHE_BYTES = 4 * 1024 * 1024;
+var NATIVE_INFLATE_BYTES = 64 * 1024;
+function packKey(name) {
+  return `${PACK_PREFIX}${name}${PACK_SUFFIX}`;
+}
+function packNameFromKey(key) {
+  return key.startsWith(PACK_PREFIX) && key.endsWith(PACK_SUFFIX) ? key.slice(PACK_PREFIX.length, -PACK_SUFFIX.length) : null;
+}
+function pause(attempt) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, Math.random() * Math.min(1000, 100 * 2 ** attempt));
+  });
+}
+
+class PackedObjects {
+  bucket;
+  #loaded;
+  #refreshed = false;
+  #packs = new ByteCache(PACK_CACHE_BYTES);
+  #contents = new ByteCache(CONTENT_CACHE_BYTES);
+  constructor(bucket) {
+    this.bucket = bucket;
+  }
+  async#read() {
+    const object = await this.bucket.get(INDEX_KEY);
+    if (!object)
+      return { index: new PackIndex, etag: null };
+    const file = new Uint8Array(await object.arrayBuffer());
+    return { index: await PackIndex.parse(file), etag: object.etag };
+  }
+  async#load() {
+    const loading = this.#loaded ??= this.#read();
+    try {
+      return await loading;
+    } catch (error) {
+      if (this.#loaded === loading)
+        this.#loaded = undefined;
+      throw error;
+    }
+  }
+  async index() {
+    return (await this.#load()).index;
+  }
+  async reload() {
+    this.#loaded = undefined;
+    return this.index();
+  }
+  async forgetLostPacks() {
+    const { index, etag } = await this.#load();
+    let isLost = false;
+    await eachWithLimit(index.packs, PARALLEL_LOOKUPS, async ({ name }) => {
+      if (!await this.bucket.head(packKey(name)))
+        isLost = true;
+    });
+    if (isLost)
+      this.#loaded = Promise.resolve({ index: new PackIndex, etag });
+  }
+  async save(added) {
+    for (let attempt = 1;; attempt++) {
+      const { index, etag } = await this.#load();
+      try {
+        if (await this.#write(index, etag))
+          return;
+        if (attempt === MAX_INDEX_ATTEMPTS) {
+          throw new Error("concurrent pack index update");
+        }
+      } catch (error) {
+        if (attempt >= MAX_INDEX_FAILURES)
+          throw error;
+      }
+      await pause(attempt);
+      const latest = await this.reload();
+      added = latest.adopt(index, added);
+    }
+  }
+  async#write(index, etag) {
+    const written = await this.bucket.put(INDEX_KEY, await index.serialize(), {
+      onlyIf: etag === null ? { etagDoesNotMatch: "*" } : { etagMatches: etag }
+    });
+    if (!written)
+      return false;
+    this.#loaded = Promise.resolve({ index, etag: written.etag });
+    return true;
+  }
+  async find(id) {
+    if (!isValidSha(id))
+      return null;
+    const index = await this.index();
+    const ordinal = index.ordinal(id);
+    return index.isStored(ordinal) ? { index, ordinal } : null;
+  }
+  async findAgain(id) {
+    if (this.#refreshed || !isValidSha(id))
+      return null;
+    this.#refreshed = true;
+    await this.reload();
+    return this.find(id);
+  }
+  async read({ index, ordinal }, maxBytes) {
+    if (index.objectSize(ordinal) > maxBytes) {
+      throw new GitObjectTooLargeError(maxBytes);
+    }
+    return {
+      type: index.type(ordinal),
+      content: await this.content(index, ordinal)
+    };
+  }
+  async parents(id) {
+    const found = await this.find(id);
+    if (!found)
+      return null;
+    const { index, ordinal } = found;
+    if (index.isMalformed(ordinal) || index.typeNumber(ordinal) !== PACK_OBJ.COMMIT) {
+      return null;
+    }
+    return index.parents(ordinal).map((parent) => index.id(parent));
+  }
+  async pack(index, number) {
+    const { name, bytes } = index.packs[number];
+    const cached = this.#packs.get(name);
+    if (cached)
+      return cached;
+    const loading = (async () => {
+      const object = await this.bucket.get(packKey(name));
+      if (!object)
+        throw new Error(`stored pack is missing: ${name}`);
+      const pack = new Uint8Array(await object.arrayBuffer());
+      if (pack.byteLength !== bytes) {
+        throw new Error(`stored pack is damaged: ${name}`);
+      }
+      return pack;
+    })();
+    this.#packs.set(name, loading, bytes);
+    try {
+      return await loading;
+    } catch (error) {
+      this.#packs.delete(name);
+      throw error;
+    }
+  }
+  async preload(index, ordinals) {
+    const numbers = new Set;
+    for (const ordinal of ordinals) {
+      if (index.isStored(ordinal))
+        numbers.add(index.pack(ordinal));
+    }
+    let bytes = 0;
+    for (const number of numbers)
+      bytes += index.packs[number].bytes;
+    if (numbers.size < 2 || bytes > PACK_CACHE_BYTES)
+      return;
+    await Promise.all([...numbers].map((number) => this.pack(index, number)));
+  }
+  async entry(index, ordinal) {
+    const pack = await this.pack(index, index.pack(ordinal));
+    const offset = index.offset(ordinal);
+    return pack.subarray(offset, offset + index.length(ordinal));
+  }
+  async content(index, ordinal) {
+    const chain = [];
+    let content;
+    for (let next = ordinal;next >= 0; next = index.base(next)) {
+      content = this.#contents.get(index.id(next));
+      if (content)
+        break;
+      chain.push(next);
+    }
+    await this.preload(index, chain);
+    while (chain.length > 0) {
+      const payload = await this.#payload(index, chain.pop());
+      content = content ? applyDelta(content, payload) : payload;
+    }
+    if (!content)
+      throw new Error("no such packed object");
+    this.#contents.set(index.id(ordinal), content, content.byteLength);
+    return content;
+  }
+  async#payload(index, ordinal) {
+    const entry = await this.entry(index, ordinal);
+    const { typeNum, size, next } = readObjectHeader(entry, 0);
+    const start = typeNum === PACK_OBJ.REF_DELTA ? next + 20 : next;
+    return size < NATIVE_INFLATE_BYTES ? inflateZlibAt(entry, start, size).output : inflate(entry.subarray(start), size);
+  }
+}
+function packsOf(store) {
+  return store.packs;
+}
+
+// src/git/object-store.ts
+var OBJECT_PREFIX = "objects";
+function assertCompressedSize(bytes) {
+  if (bytes.byteLength > MAX_GIT_COMPRESSED_OBJECT_BYTES) {
+    throw new GitResourceLimitError(`Compressed Git object exceeds the ${MAX_GIT_COMPRESSED_OBJECT_BYTES}-byte limit`);
+  }
+}
+function getObjectKey(sha) {
+  return `${OBJECT_PREFIX}/${sha.substring(0, 2)}/${sha.substring(2)}`;
+}
+async function putBlob(bucket, content) {
+  if (content.byteLength > MAX_GIT_OBJECT_BYTES) {
+    throw new GitResourceLimitError(`Git object exceeds the ${MAX_GIT_OBJECT_BYTES}-byte limit`);
+  }
+  const sha = await hashObject("blob", content);
+  const key = getObjectKey(sha);
+  if (await isStored(bucket, sha))
+    return sha;
+  const raw = encodeBlob(content);
+  const compressed = await deflate(raw);
+  assertCompressedSize(compressed);
+  await bucket.put(key, compressed);
+  return sha;
+}
+async function putTree(bucket, entries) {
+  const treeContent = encodeTreeContent(entries);
+  assertCanonicalTree(treeContent);
+  if (treeContent.byteLength > MAX_GIT_OBJECT_BYTES) {
+    throw new GitResourceLimitError(`Git object exceeds the ${MAX_GIT_OBJECT_BYTES}-byte limit`);
+  }
+  const sha = await hashObject("tree", treeContent);
+  const key = getObjectKey(sha);
+  if (await isStored(bucket, sha))
+    return sha;
+  const raw = encodeTree(entries);
+  const compressed = await deflate(raw);
+  assertCompressedSize(compressed);
+  await bucket.put(key, compressed);
+  return sha;
+}
+async function putCommit(bucket, commit) {
+  const commitContent = encodeCommitContent(commit);
+  if (commitContent.byteLength > MAX_GIT_OBJECT_BYTES) {
+    throw new GitResourceLimitError(`Git object exceeds the ${MAX_GIT_OBJECT_BYTES}-byte limit`);
+  }
+  const sha = await hashObject("commit", commitContent);
+  const key = getObjectKey(sha);
+  if (await isStored(bucket, sha))
+    return sha;
+  const raw = encodeCommit(commit);
+  const compressed = await deflate(raw);
+  assertCompressedSize(compressed);
+  await bucket.put(key, compressed);
+  return sha;
+}
+async function putRawObject(bucket, raw) {
+  if (raw.byteLength > MAX_GIT_RAW_OBJECT_BYTES) {
+    throw new GitResourceLimitError(`Raw Git object exceeds the ${MAX_GIT_RAW_OBJECT_BYTES}-byte limit`);
+  }
+  const sha = await sha1(raw);
+  const key = getObjectKey(sha);
+  if (await isStored(bucket, sha))
+    return sha;
+  const compressed = await deflate(raw);
+  assertCompressedSize(compressed);
+  await bucket.put(key, compressed);
+  return sha;
+}
+async function putObject(bucket, type, content) {
+  const maxBytes = type === "tag" ? MAX_TAG_OBJECT_BYTES : MAX_GIT_OBJECT_BYTES;
+  if (content.byteLength > maxBytes) {
+    throw new GitResourceLimitError(`Git object exceeds the ${maxBytes}-byte limit`);
+  }
+  const header = new TextEncoder().encode(`${type} ${content.length}\x00`);
+  return putRawObject(bucket, concatBytes(header, content));
+}
+async function readPacked(bucket, sha, maxBytes) {
+  const packs = packsOf(bucket);
+  const found = await packs?.find(sha);
+  return packs && found ? packs.read(found, maxBytes) : null;
+}
+async function getLooseObject(bucket, sha, maxBytes = MAX_GIT_RAW_OBJECT_BYTES) {
+  const object = await bucket.get(getObjectKey(sha));
+  if (!object)
+    return null;
+  return inflate(await readLooseBody(object), Math.min(maxBytes, MAX_GIT_RAW_OBJECT_BYTES));
+}
+async function readLooseBody(object) {
+  if (object.size !== undefined && (!Number.isSafeInteger(object.size) || object.size < 0 || object.size > MAX_GIT_COMPRESSED_OBJECT_BYTES)) {
+    throw new GitResourceLimitError(`Compressed Git object exceeds the ${MAX_GIT_COMPRESSED_OBJECT_BYTES}-byte limit`);
+  }
+  const compressed = new Uint8Array(await object.arrayBuffer());
+  assertCompressedSize(compressed);
+  return compressed;
+}
+async function getObject(bucket, sha, maxContentBytes = MAX_GIT_OBJECT_BYTES) {
+  const effectiveMaxContentBytes = Math.min(maxContentBytes, MAX_GIT_OBJECT_BYTES);
+  const packed = await readPacked(bucket, sha, effectiveMaxContentBytes);
+  if (packed)
+    return packed;
+  if (!isValidSha(sha))
+    return null;
+  const raw = await getLooseObject(bucket, sha, effectiveMaxContentBytes + 128);
+  if (!raw) {
+    const packs = packsOf(bucket);
+    const found = await packs?.findAgain(sha);
+    return packs && found ? packs.read(found, effectiveMaxContentBytes) : null;
+  }
+  const object = decodeObject(raw);
+  if (object.content.byteLength > effectiveMaxContentBytes) {
+    throw new GitObjectTooLargeError(effectiveMaxContentBytes);
+  }
+  return object;
+}
+async function getBlob(bucket, sha, maxBytes = MAX_GIT_OBJECT_BYTES) {
+  const obj = await getObject(bucket, sha, maxBytes);
+  if (!obj || obj.type !== "blob")
+    return null;
+  return obj.content;
+}
+async function getTreeEntries(bucket, sha, maxBytes = MAX_GIT_OBJECT_BYTES) {
+  const obj = await getObject(bucket, sha, maxBytes);
+  if (!obj || obj.type !== "tree")
+    return null;
+  return decodeStoredTree(obj.content);
+}
+async function getCommitData(bucket, sha, maxBytes = MAX_GIT_OBJECT_BYTES) {
+  const obj = await getObject(bucket, sha, maxBytes);
+  if (!obj || obj.type !== "commit")
+    return null;
+  const commit = decodeCommit(obj.content);
+  commit.sha = sha;
+  return commit;
+}
+async function getCommitParents(bucket, sha) {
+  const packed = await packsOf(bucket)?.parents(sha);
+  return packed ?? (await getCommitData(bucket, sha))?.parents ?? null;
+}
+async function looseObjectExists(bucket, sha) {
+  return await bucket.head(getObjectKey(sha)) !== null;
+}
+async function isStored(bucket, sha) {
+  if (await packsOf(bucket)?.find(sha))
+    return true;
+  return looseObjectExists(bucket, sha);
+}
+async function objectExists(bucket, sha) {
+  if (!isValidSha(sha))
+    return false;
+  if (await isStored(bucket, sha))
+    return true;
+  return Boolean(await packsOf(bucket)?.findAgain(sha));
 }
 
 // src/git/pack.ts
-var TEXT_ENCODER3 = new TextEncoder;
+var PACK_HEADER_BYTES = 12;
 function packHeader(objectCount) {
-  const header = new Uint8Array(12);
-  header.set(TEXT_ENCODER3.encode("PACK"), 0);
+  const header = new Uint8Array(PACK_HEADER_BYTES);
+  header.set(new TextEncoder().encode("PACK"), 0);
   const view = new DataView(header.buffer);
   view.setUint32(4, 2, false);
   view.setUint32(8, objectCount, false);
   return header;
 }
-async function appendPackObject(chunks, obj, budget) {
-  const maxObjectBytes = obj.type === "tag" ? MAX_TAG_OBJECT_BYTES : MAX_GIT_OBJECT_BYTES;
-  if (obj.content.byteLength > maxObjectBytes) {
+async function encodePackEntry(type, content) {
+  const maxObjectBytes = type === "tag" ? MAX_TAG_OBJECT_BYTES : MAX_GIT_OBJECT_BYTES;
+  if (content.byteLength > maxObjectBytes) {
     throw new GitResourceLimitError(`pack: object exceeds the ${maxObjectBytes}-byte limit`);
   }
-  if (budget.inflatedBytes > MAX_PACK_INFLATED_BYTES - obj.content.byteLength) {
-    throw new GitResourceLimitError(`pack: objects exceed the ${MAX_PACK_INFLATED_BYTES}-byte limit`);
-  }
-  budget.inflatedBytes += obj.content.byteLength;
-  const header = encodePackObjectHeader(gitTypeToNumber(obj.type), obj.content.length);
-  const compressed = await deflate(obj.content);
-  if (budget.encodedBytes > MAX_PACK_BYTES - header.byteLength - compressed.byteLength) {
-    throw new GitResourceLimitError(`pack: encoded output exceeds the ${MAX_PACK_BYTES}-byte limit`);
-  }
-  budget.encodedBytes += header.byteLength + compressed.byteLength;
-  chunks.push(header, compressed);
+  return concatBytes(encodePackObjectHeader(gitTypeToNumber(type), content.length), await deflate(content));
 }
-async function finishPack(chunks, objectCount) {
-  chunks[0] = packHeader(objectCount);
-  const body = concatBytes(...chunks);
-  chunks.length = 0;
-  const trailer = hexToBytes(await sha1(body));
-  const pack = new Uint8Array(body.byteLength + trailer.byteLength);
-  pack.set(body);
-  pack.set(trailer, body.byteLength);
+function packDeltaHeader(deltaBytes, baseId) {
+  return concatBytes(encodePackObjectHeader(PACK_OBJ.REF_DELTA, deltaBytes), hexToBytes(baseId));
+}
+async function assemblePack(entries, objectCount) {
+  let length = PACK_HEADER_BYTES + 20;
+  for (const entry of entries)
+    length += entry.byteLength;
+  const pack = new Uint8Array(length);
+  pack.set(packHeader(objectCount));
+  let offset = PACK_HEADER_BYTES;
+  for (const entry of entries) {
+    pack.set(entry, offset);
+    offset += entry.byteLength;
+  }
+  pack.set(hexToBytes(await sha1(pack.subarray(0, offset))), offset);
   return pack;
 }
-async function writePackFromShas(bucket, shas) {
-  if (shas.length > MAX_PACK_OBJECTS) {
-    throw new GitResourceLimitError(`pack: object count exceeds the ${MAX_PACK_OBJECTS}-entry limit`);
+
+// src/git/pack-writer.ts
+var PARALLEL_UPLOADS = 3;
+var PARALLEL_READS = 8;
+var MAX_SMALL_PACKS = 7;
+var MERGE_BYTES = 4 * STORED_PACK_BYTES;
+var RETENTION_MS = 24 * 60 * 60 * 1000;
+
+class PackWriter {
+  store;
+  index;
+  added = new Set;
+  #entries = [];
+  #ordinals = [];
+  #bytes = 0;
+  #uploads = new Set;
+  constructor(store, index) {
+    this.store = store;
+    this.index = index;
   }
-  const chunks = [packHeader(0)];
-  const missing = [];
-  const budget = {
-    inflatedBytes: 0,
-    encodedBytes: 12 + 20
-  };
-  let written = 0;
-  for (const sha of shas) {
-    const obj = await getObject(bucket, sha);
-    if (!obj) {
-      missing.push(sha);
-      continue;
+  get isEmpty() {
+    return this.#bytes === 0 && this.added.size === 0;
+  }
+  async add(ordinal, parts) {
+    let length = 0;
+    for (const part of parts)
+      length += part.byteLength;
+    if (this.#bytes > 0 && this.#bytes + length > STORED_PACK_BYTES) {
+      await this.#flush();
     }
-    await appendPackObject(chunks, obj, budget);
-    written += 1;
+    this.#entries.push(...parts);
+    this.#ordinals.push(ordinal, length);
+    this.#bytes += length;
   }
-  const pack = await finishPack(chunks, written);
-  return { pack, written, missing };
+  async finish() {
+    if (this.#bytes > 0)
+      await this.#flush();
+    await Promise.all(this.#uploads);
+  }
+  async#flush() {
+    const pack = await assemblePack(this.#entries, this.#ordinals.length / 2);
+    const name = `${Date.now().toString(36)}-${crypto.randomUUID()}`;
+    const number = this.index.addPack({ name, bytes: pack.byteLength });
+    this.added.add(number);
+    let offset = PACK_HEADER_BYTES;
+    for (let i = 0;i < this.#ordinals.length; i += 2) {
+      const length = this.#ordinals[i + 1];
+      this.index.place(this.#ordinals[i], number, offset, length);
+      offset += length;
+    }
+    this.#entries = [];
+    this.#ordinals = [];
+    this.#bytes = 0;
+    if (this.#uploads.size >= PARALLEL_UPLOADS)
+      await Promise.race(this.#uploads);
+    const upload = this.store.put(packKey(name), pack).then(() => {
+      this.#uploads.delete(upload);
+    });
+    upload.catch(() => {
+      return;
+    });
+    this.#uploads.add(upload);
+  }
+}
+async function mergeSmallPacks(store, index, writer, now = Date.now()) {
+  const small = [...index.packs.entries()].filter(([n, { bytes }]) => bytes < STORED_PACK_BYTES / 2 && !writer.added.has(n)).sort(([, a], [, b]) => a.bytes - b.bytes);
+  if (small.length < MAX_SMALL_PACKS)
+    return false;
+  const merged = new Map;
+  let bytes = 0;
+  for (const [number, pack] of small) {
+    bytes += pack.bytes;
+    if (bytes > MERGE_BYTES)
+      break;
+    merged.set(number, new Uint8Array);
+  }
+  try {
+    await eachWithLimit([...merged.keys()], PARALLEL_READS, async (number) => {
+      merged.set(number, await store.packs.pack(index, number));
+    });
+  } catch {
+    return false;
+  }
+  const moved = index.objectsByPack((ordinal) => merged.has(index.pack(ordinal)));
+  for (const [number, ordinals] of moved) {
+    const pack = merged.get(number);
+    for (const ordinal of ordinals) {
+      const offset = index.offset(ordinal);
+      const entry = pack.subarray(offset, offset + index.length(ordinal));
+      await writer.add(ordinal, [entry]);
+    }
+  }
+  index.retired = [
+    ...index.retired.filter(({ at }) => at >= now - RETENTION_MS),
+    ...[...merged.keys()].map((n) => ({ name: index.packs[n].name, at: now }))
+  ];
+  return true;
+}
+async function removeUnusedPacks(store, now = Date.now()) {
+  const index = await store.packs.index();
+  const used = new Set([...index.packs, ...index.retired].map(({ name }) => name));
+  const page = await store.list({ prefix: PACK_PREFIX, limit: 1000 });
+  const unused = page.objects.flatMap(({ key }) => {
+    const name = packNameFromKey(key);
+    if (name === null || used.has(name))
+      return [];
+    const written = Number.parseInt(name.split("-", 1)[0], 36);
+    return written < now - RETENTION_MS ? [key] : [];
+  });
+  if (unused.length > 0)
+    await store.delete(unused);
+}
+
+// src/git/reachability.ts
+var PARALLEL_READS2 = 16;
+var LARGE_OBJECT_BYTES2 = 1024 * 1024;
+var MAX_ROUNDS = 4;
+var LOOSE_PREFIX = "objects/";
+
+class Marks {
+  #marks = new Uint8Array(4096);
+  has(ordinal) {
+    return this.#marks[ordinal] === 1;
+  }
+  add(ordinal) {
+    if (ordinal >= this.#marks.length) {
+      const next = new Uint8Array((ordinal + 1) * 2);
+      next.set(this.#marks);
+      this.#marks = next;
+    }
+    this.#marks[ordinal] = 1;
+  }
+}
+
+class ObjectGraph {
+  store;
+  index;
+  problems = new Map;
+  #entries = new Map;
+  #prefetched = new Map;
+  #hasher = new ObjectHasher;
+  #heldBytes = 0;
+  #rounds = 0;
+  constructor(store, index) {
+    this.store = store;
+    this.index = index;
+  }
+  static async open(store) {
+    const index = await packsOf(store)?.index();
+    return new ObjectGraph(store, index ?? new PackIndex);
+  }
+  async walk(roots, seen, options = {}) {
+    const { index } = this;
+    const { limitDepth = true } = options;
+    const maxObjects = Math.min(MAX_REACHABLE_OBJECTS, Math.max(0, Math.floor(options.maxObjects ?? MAX_REACHABLE_OBJECTS)));
+    const found = [];
+    const pending = [];
+    for (const root of roots)
+      pending.push(root, 0);
+    const isSeen = (ordinal) => seen.has(ordinal);
+    for (;; ) {
+      const absent = new Map;
+      while (pending.length > 0) {
+        const depth = pending.pop();
+        const ordinal = pending.pop();
+        if (seen.has(ordinal))
+          continue;
+        const type = index.typeNumber(ordinal);
+        if (!index.isAvailable(ordinal) && type !== PACK_OBJ.BLOB) {
+          if (!absent.has(ordinal))
+            absent.set(ordinal, depth);
+          continue;
+        }
+        if (found.length >= maxObjects) {
+          throw new GitResourceLimitError(`reachability exceeds the ${maxObjects}-object limit`);
+        }
+        seen.add(ordinal);
+        found.push(ordinal);
+        if (type === PACK_OBJ.BLOB)
+          continue;
+        const level = type === PACK_OBJ.TREE ? Math.max(0, depth) : 0;
+        const tags = type === PACK_OBJ.TAG ? -depth : 0;
+        if (limitDepth && level > MAX_TREE_DEPTH) {
+          throw new GitResourceLimitError(`tree depth exceeds the ${MAX_TREE_DEPTH}-level limit`);
+        }
+        if (limitDepth && tags >= MAX_TAG_PEEL_DEPTH) {
+          throw new GitResourceLimitError(`tag chain exceeds the ${MAX_TAG_PEEL_DEPTH}-object depth limit`);
+        }
+        const below = type === PACK_OBJ.TAG ? -(tags + 1) : 0;
+        index.forEachReference(ordinal, (target, directory) => {
+          if (!seen.has(target))
+            pending.push(target, directory ? level + 1 : below);
+        }, isSeen);
+      }
+      if (absent.size === 0)
+        return found;
+      await this.load([...absent.keys()]);
+      for (const [ordinal, depth] of absent) {
+        if (index.isAvailable(ordinal))
+          pending.push(ordinal, depth);
+        else if (options.onMissing)
+          options.onMissing(ordinal);
+        else
+          throw this.missing(ordinal);
+      }
+    }
+  }
+  missing(ordinal) {
+    return new Error(`reachable object is missing: ${this.index.id(ordinal)}`);
+  }
+  get hasRoom() {
+    return this.#heldBytes < LOOSE_CACHE_BYTES;
+  }
+  async load(ordinals) {
+    this.#rounds += 1;
+    if (this.#rounds === MAX_ROUNDS)
+      await this.#prefetch();
+    for await (const [ordinal, body] of this.#read(ordinals)) {
+      if (!body)
+        continue;
+      const entry = await this.#describe(ordinal, body);
+      if (this.hasRoom) {
+        this.#entries.set(ordinal, entry);
+        this.#heldBytes += entry.byteLength;
+      } else {
+        this.index.releaseLoose(ordinal);
+      }
+    }
+  }
+  held() {
+    return [...this.#entries.keys()];
+  }
+  async* entries(ordinals) {
+    for (let start = 0;start < ordinals.length; start += PARALLEL_READS2) {
+      const window = ordinals.slice(start, start + PARALLEL_READS2);
+      const bodies = this.#read(window.filter((n) => !this.#entries.has(n)));
+      for (const ordinal of window) {
+        const held = this.#entries.get(ordinal);
+        if (held) {
+          yield [ordinal, held];
+          continue;
+        }
+        const { value } = await bodies.next();
+        const body = value?.[1];
+        yield [ordinal, body ? await this.#describe(ordinal, body) : null];
+      }
+    }
+  }
+  async#describe(ordinal, body) {
+    const { type, content } = decodeObject(await inflate(body));
+    const id = this.index.id(ordinal);
+    if (bytesToHex(await this.#hasher.id(type, content)) !== id) {
+      throw new Error(`stored object is damaged: ${id}`);
+    }
+    const problem = this.index.describe(ordinal, type, content);
+    if (problem)
+      this.problems.set(ordinal, problem);
+    return encodePackEntry(type, content);
+  }
+  async* #read(ordinals) {
+    for (let start = 0;start < ordinals.length; start += PARALLEL_READS2) {
+      const window = ordinals.slice(start, start + PARALLEL_READS2);
+      const bodies = await Promise.all(window.map((n) => this.#body(this.index.id(n), LARGE_OBJECT_BYTES2)));
+      for (const [i, ordinal] of window.entries()) {
+        const body = bodies[i];
+        bodies[i] = null;
+        yield [
+          ordinal,
+          body === undefined ? await this.#body(this.index.id(ordinal)) ?? null : body
+        ];
+      }
+    }
+  }
+  async#body(id, maxBytes = MAX_GIT_COMPRESSED_OBJECT_BYTES) {
+    const prefetched = this.#prefetched.get(id);
+    if (prefetched) {
+      this.#prefetched.delete(id);
+      this.#heldBytes -= prefetched.byteLength;
+      return prefetched;
+    }
+    const object = await this.store.get(getObjectKey(id));
+    if (!object)
+      return null;
+    if (object.size !== undefined && object.size > maxBytes) {
+      await object.body?.cancel();
+      if (maxBytes < MAX_GIT_COMPRESSED_OBJECT_BYTES)
+        return;
+    }
+    return readLooseBody(object);
+  }
+  async#prefetch() {
+    const ids = [];
+    let cursor;
+    do {
+      const page = await this.store.list({
+        prefix: LOOSE_PREFIX,
+        limit: 1000,
+        ...cursor ? { cursor } : {}
+      });
+      for (const { key } of page.objects) {
+        const id = key.slice(LOOSE_PREFIX.length).replace("/", "");
+        if (!/^[0-9a-f]{40}$/u.test(id))
+          continue;
+        const ordinal = this.index.ordinal(id);
+        if (ordinal < 0 || !this.index.isAvailable(ordinal))
+          ids.push(id);
+      }
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor && ids.length < MAX_REACHABLE_OBJECTS);
+    await eachWithLimit(ids, PARALLEL_READS2, async (id) => {
+      if (!this.hasRoom || this.#prefetched.has(id))
+        return;
+      const body = await this.#body(id, LARGE_OBJECT_BYTES2);
+      if (!body)
+        return;
+      this.#prefetched.set(id, body);
+      this.#heldBytes += body.byteLength;
+    });
+  }
+}
+
+// src/git/send-pack.ts
+var PACKS_AHEAD = 2;
+var CHUNK_BYTES = 64 * 1024;
+var MAX_PIECES = 1024;
+async function packToSend(store, wants, common, thin) {
+  const index = await store.packs.index();
+  const graph = new ObjectGraph(store, index);
+  const seen = new Marks;
+  const clientHas = new Marks;
+  const known = await graph.walk(common.map((id) => index.internId(id)), seen, { onMissing: () => {
+    return;
+  }, limitDepth: false });
+  for (const ordinal of known)
+    clientHas.add(ordinal);
+  const wanted = await graph.walk(wants.map((id) => index.internId(id)), seen);
+  const sent = new Marks;
+  for (const ordinal of wanted)
+    sent.add(ordinal);
+  const packed = index.objectsByPack((ordinal) => sent.has(ordinal));
+  const loose = wanted.filter((ordinal) => !index.isStored(ordinal));
+  const canCopy = (ordinal) => {
+    const base = index.base(ordinal);
+    return base < 0 || sent.has(base) || thin && clientHas.has(base);
+  };
+  async function* body() {
+    yield packHeader(wanted.length);
+    const numbers = [...packed.keys()];
+    for (const [i, number] of numbers.entries()) {
+      for (const next of numbers.slice(i + 1, i + 1 + PACKS_AHEAD)) {
+        if (index.packs[next].bytes <= STORED_PACK_BYTES * 1.5) {
+          store.packs.pack(index, next).catch(() => {
+            return;
+          });
+        }
+      }
+      const pack = await store.packs.pack(index, number);
+      let start = 0;
+      let end = 0;
+      for (const ordinal of packed.get(number)) {
+        const offset = index.offset(ordinal);
+        if (canCopy(ordinal)) {
+          if (offset !== end) {
+            if (end > start)
+              yield pack.subarray(start, end);
+            start = offset;
+          }
+          end = offset + index.length(ordinal);
+          continue;
+        }
+        if (end > start)
+          yield pack.subarray(start, end);
+        start = end = 0;
+        yield await encodePackEntry(index.type(ordinal), await store.packs.content(index, ordinal));
+      }
+      if (end > start)
+        yield pack.subarray(start, end);
+    }
+    for await (const [ordinal, entry] of graph.entries(loose)) {
+      if (!entry)
+        throw graph.missing(ordinal);
+      yield entry;
+    }
+  }
+  async function* withChecksum() {
+    const checksum = new Sha1;
+    let pieces = [];
+    let bytes = 0;
+    for await (const piece of body()) {
+      checksum.update(piece);
+      pieces.push(piece);
+      bytes += piece.byteLength;
+      if (bytes < CHUNK_BYTES && pieces.length < MAX_PIECES)
+        continue;
+      yield concatBytes(...pieces);
+      pieces = [];
+      bytes = 0;
+    }
+    yield concatBytes(...pieces, checksum.digest());
+  }
+  return withChecksum();
+}
+
+// src/git/store-push.ts
+var MAX_MOVED_FILES = 1000;
+var LARGE_FILE_BYTES = 1024 * 1024;
+var MAX_ENCODED_BYTES = 8 * 1024 * 1024;
+var NOTHING_RECEIVED = {
+  suspects: new Map,
+  *entries() {}
+};
+async function storePush(store, push) {
+  if (push.currentTips.length === 0)
+    await store.packs.forgetLostPacks();
+  const index = await store.packs.index();
+  const graph = new ObjectGraph(store, index);
+  const received = push.pack.length > 0 ? await receiveObjects(store, index, push.pack) : NOTHING_RECEIVED;
+  const seen = new Marks;
+  const published = await graph.walk(push.currentTips.map((id) => index.internId(id)), seen, { onMissing: () => {
+    return;
+  }, limitDepth: false });
+  for (const [ordinal, problem] of received.suspects) {
+    graph.problems.set(ordinal, problem);
+    if (!seen.has(ordinal) && !await looseObjectExists(store, index.id(ordinal))) {
+      throw problem;
+    }
+  }
+  const tips = push.refs.map((ref) => index.internId(ref.newId));
+  await graph.load([...new Set(tips)].filter((tip) => !index.isAvailable(tip)));
+  if (!tips.every((tip) => index.isAvailable(tip))) {
+    throw new Error("new ref target is missing");
+  }
+  const fresh = await graph.walk(tips, seen, {
+    onMissing: (ordinal) => {
+      const isParent = index.typeNumber(ordinal) === PACK_OBJ.COMMIT;
+      throw push.shallow.size > 0 && isParent ? new Error("shallow update not allowed") : graph.missing(ordinal);
+    }
+  });
+  await checkNewObjects(graph, fresh);
+  if (published.length + fresh.length > MAX_REACHABLE_OBJECTS) {
+    throw new GitResourceLimitError(`repository exceeds the ${MAX_REACHABLE_OBJECTS}-object limit`);
+  }
+  push.refs.forEach((ref, i) => checkBranch(index, ref, tips[i]));
+  const writer = new PackWriter(store, index);
+  for (const [ordinal, parts] of received.entries()) {
+    await writer.add(ordinal, parts);
+  }
+  await moveLooseObjects(graph, [...published, ...fresh], writer);
+  if (writer.isEmpty)
+    return false;
+  const merged = await mergeSmallPacks(store, index, writer);
+  await writer.finish();
+  await store.packs.save(writer.added);
+  return merged;
+}
+function canBeBase(index, ordinal, hasRoom) {
+  if (index.isHeld(ordinal))
+    return index.depth(ordinal) < MAX_DELTA_DEPTH;
+  if (!index.isStored(ordinal))
+    return false;
+  if (!hasRoom)
+    return true;
+  return index.depth(ordinal) < MAX_DELTA_DEPTH && (index.objectSize(ordinal) > LARGE_FILE_BYTES || lastPack(index, ordinal) === index.pack(ordinal));
+}
+function lastPack(index, ordinal) {
+  let last = ordinal;
+  for (let next = ordinal;next >= 0; next = index.base(next))
+    last = next;
+  return index.pack(last);
+}
+async function receiveObjects(store, index, pack) {
+  const reader = new PackReader(pack);
+  const ordinals = new Uint32Array(reader.count);
+  const isNew = new Uint8Array(reader.count);
+  const encoded = new Map;
+  let encodedBytes = 0;
+  const suspects = new Map;
+  await reader.read(async ({ entry, type, content, id, base }) => {
+    const ordinal = index.intern(id);
+    ordinals[entry] = ordinal;
+    if (index.isAvailable(ordinal))
+      return;
+    isNew[entry] = 1;
+    let baseOrdinal = -1;
+    if (base) {
+      baseOrdinal = "entry" in base ? ordinals[base.entry] : index.ordinal(base.id);
+      if (!canBeBase(index, baseOrdinal, encodedBytes < MAX_ENCODED_BYTES)) {
+        baseOrdinal = -1;
+        const whole = await encodePackEntry(type, content);
+        encoded.set(entry, whole);
+        encodedBytes += whole.byteLength;
+      }
+    }
+    const problem = index.describe(ordinal, type, content, baseOrdinal);
+    if (problem && type === "tree")
+      suspects.set(ordinal, problem);
+  }, {
+    externalBase: async (id) => {
+      const ordinal = index.ordinal(id);
+      if (index.isStored(ordinal)) {
+        return store.packs.read({ index, ordinal }, MAX_GIT_OBJECT_BYTES);
+      }
+      const raw = await getLooseObject(store, id);
+      return raw ? decodeObject(raw) : null;
+    },
+    orderBases: async (ids) => {
+      const bases = ids.map((id) => {
+        const ordinal = index.ordinal(id);
+        const isStored = index.isStored(ordinal);
+        return {
+          id,
+          ordinal,
+          first: isStored ? index.pack(ordinal) : -1,
+          last: isStored ? lastPack(index, ordinal) : -1
+        };
+      });
+      await store.packs.preload(index, bases.map(({ ordinal }) => ordinal));
+      return bases.sort((a, b) => a.first - b.first || a.last - b.last).map(({ id }) => id);
+    }
+  });
+  return {
+    suspects,
+    *entries() {
+      for (let entry = 0;entry < reader.count; entry++) {
+        if (isNew[entry] === 0)
+          continue;
+        const ordinal = ordinals[entry];
+        const whole = encoded.get(entry);
+        if (whole) {
+          yield [ordinal, [whole]];
+          continue;
+        }
+        const { bytes, size } = reader.compressed(entry);
+        const base = index.base(ordinal);
+        const header = base >= 0 ? packDeltaHeader(size, index.id(base)) : encodePackObjectHeader(index.typeNumber(ordinal), size);
+        yield [ordinal, [header, bytes]];
+      }
+    }
+  };
+}
+async function checkNewObjects(graph, fresh) {
+  const { index } = graph;
+  const files = fresh.filter((ordinal) => !index.isAvailable(ordinal));
+  if (files.length > 0)
+    await graph.load(files);
+  for (const ordinal of files) {
+    if (!index.isAvailable(ordinal))
+      throw graph.missing(ordinal);
+  }
+  const checked = new Marks;
+  for (const ordinal of fresh) {
+    const type = index.typeNumber(ordinal);
+    if (index.isMalformed(ordinal)) {
+      throw graph.problems.get(ordinal) ?? new Error(`malformed ${index.type(ordinal)}: ${index.id(ordinal)}`);
+    }
+    if (type === PACK_OBJ.TAG)
+      continue;
+    const other = type === PACK_OBJ.COMMIT ? PACK_OBJ.COMMIT : PACK_OBJ.BLOB;
+    let isRoot = type === PACK_OBJ.COMMIT;
+    index.forEachReference(ordinal, (target, directory) => {
+      const expected = isRoot || directory ? PACK_OBJ.TREE : other;
+      isRoot = false;
+      if (index.typeNumber(target) !== expected) {
+        throw new Error(`object is not a ${numberToGitType(expected)}: ${index.id(target)}`);
+      }
+    }, (base) => checked.has(base));
+    checked.add(ordinal);
+  }
+}
+function checkBranch(index, ref, tip) {
+  if (!ref.name.startsWith("refs/heads/"))
+    return;
+  if (index.typeNumber(tip) !== PACK_OBJ.COMMIT || index.isMalformed(tip)) {
+    throw new Error("branch target is not a valid commit");
+  }
+  if (ref.oldId === null || ref.mayRewrite)
+    return;
+  const old = index.ordinal(ref.oldId);
+  const visited = new Marks;
+  const pending = [tip];
+  while (pending.length > 0) {
+    const commit = pending.pop();
+    if (commit === old)
+      return;
+    if (visited.has(commit))
+      continue;
+    visited.add(commit);
+    for (const parent of index.parents(commit))
+      pending.push(parent);
+  }
+  throw new Error("non-fast-forward branch update");
+}
+async function moveLooseObjects(graph, reachable, writer) {
+  const { index } = graph;
+  const files = [];
+  for (const ordinal of reachable) {
+    if (index.isAvailable(ordinal))
+      continue;
+    files.push(ordinal);
+    if (files.length >= MAX_MOVED_FILES)
+      break;
+  }
+  const step = 64;
+  for (let i = 0;i < files.length && graph.hasRoom; i += step) {
+    await graph.load(files.slice(i, i + step));
+  }
+  for await (const [ordinal, entry] of graph.entries(graph.held())) {
+    if (entry)
+      await writer.add(ordinal, [entry]);
+  }
 }
 
 // src/git/repo-object-store.ts
@@ -1434,12 +3086,16 @@ function repositoryPrefix(repo) {
 function repositoryObjectStore(bucket, repo) {
   const prefix = repositoryPrefix(repo);
   const key = (value) => `${prefix}${value}`;
-  return {
+  const store = {
     async get(value) {
       const object = await bucket.get(key(value));
       return object ? {
         key: object.key.slice(prefix.length),
         etag: object.etag,
+        size: object.size,
+        get body() {
+          return object.body;
+        },
         arrayBuffer: () => object.arrayBuffer()
       } : null;
     },
@@ -1467,6 +3123,7 @@ function repositoryObjectStore(bucket, repo) {
       };
     }
   };
+  return { ...store, packs: new PackedObjects(store) };
 }
 async function deleteRepositoryObjects(bucket, repo) {
   const prefix = repositoryPrefix(repo);
@@ -1674,95 +3331,9 @@ async function listRepos(bucket, options = {}) {
   return { repos, cursor: page.truncated ? page.cursor ?? null : null };
 }
 
-// src/git/reachability.ts
-var TREE_MODES = new Set(["040000", "40000"]);
-var GITLINK_MODE = "160000";
-var OID = /^[0-9a-f]{40}$/u;
-function annotatedTagTarget(content) {
-  const text = new TextDecoder().decode(content);
-  const separator = text.indexOf(`
-
-`);
-  const header = separator === -1 ? text : text.slice(0, separator);
-  for (const line of header.split(`
-`)) {
-    if (!line.startsWith("object "))
-      continue;
-    const sha = line.slice("object ".length).trim();
-    return OID.test(sha) ? sha : null;
-  }
-  return null;
-}
-async function collectReachableObjects(bucket, wants, haves, limits = {}) {
-  const maxObjects = Math.min(MAX_REACHABLE_OBJECTS, Math.max(0, Math.floor(limits.maxObjects ?? MAX_REACHABLE_OBJECTS)));
-  const reachable = new Set;
-  const visited = new Set;
-  const pending = wants.map((sha) => ({
-    sha,
-    treeDepth: 0,
-    tagDepth: 0
-  }));
-  const addReachable = (sha) => {
-    if (reachable.has(sha))
-      return;
-    if (reachable.size >= maxObjects) {
-      throw new GitResourceLimitError(`reachability exceeds the ${maxObjects}-object limit`);
-    }
-    reachable.add(sha);
-  };
-  while (pending.length > 0) {
-    const item = pending.pop();
-    if (visited.has(item.sha) || haves.has(item.sha))
-      continue;
-    visited.add(item.sha);
-    const object = await getObject(bucket, item.sha);
-    if (!object) {
-      throw new Error(`reachable object is missing: ${item.sha}`);
-    }
-    addReachable(item.sha);
-    if (object.type === "blob")
-      continue;
-    if (object.type === "tag") {
-      if (item.tagDepth >= MAX_TAG_PEEL_DEPTH) {
-        throw new GitResourceLimitError(`tag chain exceeds the ${MAX_TAG_PEEL_DEPTH}-object depth limit`);
-      }
-      const target = annotatedTagTarget(object.content);
-      if (!target)
-        throw new Error("annotated tag has an invalid target");
-      pending.push({
-        sha: target,
-        treeDepth: 0,
-        tagDepth: item.tagDepth + 1
-      });
-      continue;
-    }
-    if (object.type === "commit") {
-      const commit = decodeCommit(object.content);
-      pending.push({ sha: commit.tree, treeDepth: 0, tagDepth: 0 });
-      for (const parent of commit.parents) {
-        pending.push({ sha: parent, treeDepth: 0, tagDepth: 0 });
-      }
-      continue;
-    }
-    if (item.treeDepth > MAX_TREE_DEPTH) {
-      throw new GitResourceLimitError(`tree depth exceeds the ${MAX_TREE_DEPTH}-level limit`);
-    }
-    for (const entry of decodeTree(object.content)) {
-      if (entry.mode === GITLINK_MODE)
-        continue;
-      pending.push({
-        sha: entry.sha,
-        treeDepth: TREE_MODES.has(entry.mode) ? item.treeDepth + 1 : 0,
-        tagDepth: 0
-      });
-    }
-  }
-  return [...reachable];
-}
-
 // src/smart-http.ts
 var ZERO_OID = "0".repeat(40);
-var OID2 = /^[0-9a-f]{40}$/;
+var OID = /^[0-9a-f]{40}$/;
 var AGENT = "agent=takos-git/0.2";
 var RECEIVE_CAPABILITIES = [
   "report-status",
@@ -1774,7 +3345,9 @@ var RECEIVE_CAPABILITIES = [
 ].join(" ");
 var MAX_REF_COMMANDS = 128;
 var MAX_NEGOTIATED_HAVES = 256;
-var HAVE_LOOKUP_BATCH = 32;
+var HAVE_LOOKUP_BATCH = 16;
+var MAX_COLLECTED_PACK_BYTES = 16 * 1024 * 1024;
+var MAX_REF_UPDATE_ATTEMPTS = 10;
 function bytesToBody(bytes) {
   if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
     return bytes.buffer;
@@ -1808,7 +3381,12 @@ async function advertisedRefs(bucket, repo) {
   return { lines, tips, headSymref };
 }
 function buildUploadAdvertisement(refs) {
-  const capParts = ["multi_ack_detailed", "object-format=sha1", AGENT];
+  const capParts = [
+    "multi_ack_detailed",
+    "thin-pack",
+    "object-format=sha1",
+    AGENT
+  ];
   if (refs.headSymref)
     capParts.unshift(`symref=HEAD:${refs.headSymref}`);
   const caps = capParts.join(" ");
@@ -1854,6 +3432,7 @@ function parseUploadPackRequest(body) {
   const wants = [];
   const haves = [];
   let done = false;
+  let thin = false;
   const decoder = new TextDecoder;
   for (const line of parsePktLines(body)) {
     if (!line.payload)
@@ -1861,30 +3440,35 @@ function parseUploadPackRequest(body) {
     const text = decoder.decode(line.payload).trimEnd();
     if (text.startsWith("want ")) {
       const sha = text.slice(5, 45);
-      if (OID2.test(sha))
+      if (OID.test(sha))
         wants.push(sha);
+      thin ||= text.slice(46).split(" ").includes("thin-pack");
     } else if (text.startsWith("have ")) {
       const sha = text.slice(5, 45);
-      if (OID2.test(sha))
+      if (OID.test(sha))
         haves.push(sha);
     } else if (text === "done") {
       done = true;
     }
   }
-  return { wants, haves, done };
+  return { wants, haves, done, thin };
 }
 async function commonCommits(objectStore, haves) {
+  const index = await objectStore.packs.index();
   const candidates = [...new Set(haves)].slice(0, MAX_NEGOTIATED_HAVES);
-  const common = [];
-  for (let start = 0;start < candidates.length; start += HAVE_LOOKUP_BATCH) {
-    const batch = candidates.slice(start, start + HAVE_LOOKUP_BATCH);
-    const present = await Promise.all(batch.map((sha) => objectExists(objectStore, sha)));
-    common.push(...batch.filter((_, index) => present[index]));
+  const present = new Set(candidates.filter((sha) => index.isStored(index.ordinal(sha))));
+  const unpacked = candidates.filter((sha) => !present.has(sha));
+  const lookups = index.packs.length > 0 ? unpacked.slice(0, HAVE_LOOKUP_BATCH) : unpacked;
+  for (let start = 0;start < lookups.length; start += HAVE_LOOKUP_BATCH) {
+    await Promise.all(lookups.slice(start, start + HAVE_LOOKUP_BATCH).map(async (sha) => {
+      if (await looseObjectExists(objectStore, sha))
+        present.add(sha);
+    }));
   }
-  return common;
+  return candidates.filter((sha) => present.has(sha));
 }
 function uploadPackResult(body) {
-  return new Response(bytesToBody(body), {
+  return new Response(body instanceof Uint8Array ? bytesToBody(body) : body, {
     status: 200,
     headers: {
       "content-type": "application/x-git-upload-pack-result",
@@ -1914,7 +3498,7 @@ async function handleUploadPack(bucket, repo, requestBody) {
   } catch {
     return json({ error: "invalid_upload_pack_request" }, 400);
   }
-  const { wants, haves, done } = parsed;
+  const { wants, haves, done, thin } = parsed;
   if (wants.length === 0)
     return json({ error: "no_wants" }, 400);
   const refs = await advertisedRefs(bucket, repo);
@@ -1928,28 +3512,46 @@ async function handleUploadPack(bucket, repo, requestBody) {
 `)), pktLineString(`NAK
 `)));
   }
-  let pack;
+  const last = common.at(-1);
+  const collected = [pktLineString(last ? `ACK ${last}
+` : `NAK
+`)];
+  let chunks;
   try {
-    const shas = await collectReachableObjects(objectStore, wants, new Set(haves));
-    const written = await writePackFromShas(objectStore, shas);
-    if (written.missing.length > 0) {
-      return json({ error: "repository_incomplete" }, 500);
+    chunks = await packToSend(objectStore, wants, common, thin);
+    for (let bytes = 0;bytes <= MAX_COLLECTED_PACK_BYTES; ) {
+      const { done, value } = await chunks.next();
+      if (done)
+        return uploadPackResult(concatBytes(...collected));
+      collected.push(value);
+      bytes += value.byteLength;
     }
-    pack = written.pack;
   } catch (error) {
     if (error instanceof GitResourceLimitError) {
       return json({ error: "upload_pack_limit_exceeded" }, 413);
     }
     return json({ error: "repository_incomplete" }, 500);
   }
-  const last = common.at(-1);
-  return uploadPackResult(concatBytes(pktLineString(last ? `ACK ${last}
-` : `NAK
-`), pack));
+  return uploadPackResult(new ReadableStream({
+    async pull(controller) {
+      const ready = collected.shift();
+      if (ready)
+        return controller.enqueue(ready);
+      const { done, value } = await chunks.next();
+      if (done)
+        controller.close();
+      else
+        controller.enqueue(value);
+    },
+    async cancel() {
+      await chunks.return(undefined);
+    }
+  }));
 }
 function parseReceiveRequest(body) {
   const decoder = new TextDecoder;
   const commands = [];
+  const shallow = new Set;
   let capabilities = new Set;
   let offset = 0;
   for (;; ) {
@@ -1974,6 +3576,13 @@ function parseReceiveRequest(body) {
     if (line.endsWith(`
 `))
       line = line.slice(0, -1);
+    if (commands.length === 0 && line.startsWith("shallow ")) {
+      const sha = line.slice("shallow ".length);
+      if (!OID.test(sha))
+        throw new Error("malformed shallow line");
+      shallow.add(sha);
+      continue;
+    }
     const nul = line.indexOf("\x00");
     if (commands.length === 0 && nul !== -1) {
       capabilities = new Set(line.slice(nul + 1).split(" ").filter(Boolean));
@@ -1997,7 +3606,7 @@ function parseReceiveRequest(body) {
   }
   if (commands.length === 0)
     throw new Error("no ref commands");
-  return { commands, capabilities, pack: body.subarray(offset) };
+  return { commands, capabilities, shallow, pack: body.subarray(offset) };
 }
 function receiveResponse(commands, failure) {
   const safeFailure = failure?.replace(/[\0\r\n]/g, " ").slice(0, 160);
@@ -2028,75 +3637,9 @@ function unpackFailure(message) {
     }
   });
 }
-async function isAncestor(bucket, ancestor, descendant) {
-  const queue = [descendant];
-  const visited = new Set;
-  while (queue.length > 0) {
-    const sha = queue.pop();
-    if (sha === ancestor)
-      return true;
-    if (visited.has(sha))
-      continue;
-    visited.add(sha);
-    if (visited.size > MAX_REACHABLE_OBJECTS)
-      throw new Error("commit graph too large");
-    const commit = await getCommitData(bucket, sha);
-    if (!commit)
-      return false;
-    queue.push(...commit.parents);
-  }
-  return false;
-}
-async function validateTreeClosure(bucket, root, visited, isPublished) {
-  const queue = [root];
-  while (queue.length > 0) {
-    const sha = queue.pop();
-    if (visited.has(sha))
-      continue;
-    visited.add(sha);
-    if (visited.size > MAX_REACHABLE_OBJECTS)
-      throw new Error("object graph too large");
-    const tree = await getObject(bucket, sha);
-    if (tree?.type !== "tree")
-      throw new Error("missing or invalid tree object");
-    let entries;
-    try {
-      entries = decodeStoredTree(tree.content);
-    } catch (error) {
-      if (!(error instanceof MalformedTreeError) || !await isPublished(sha)) {
-        throw error;
-      }
-      entries = decodeTree(tree.content);
-    }
-    for (const entry of entries) {
-      if (entry.mode === "160000")
-        continue;
-      if (entry.mode === "040000" || entry.mode === "40000") {
-        queue.push(entry.sha);
-      } else if (!await objectExists(bucket, entry.sha)) {
-        throw new Error("missing tree entry object");
-      }
-    }
-  }
-}
-async function validateCommitClosure(bucket, root, isPublished) {
-  const commits = [root];
-  const visitedCommits = new Set;
-  const visitedTrees = new Set;
-  while (commits.length > 0) {
-    const sha = commits.pop();
-    if (visitedCommits.has(sha))
-      continue;
-    visitedCommits.add(sha);
-    if (visitedCommits.size > MAX_REACHABLE_OBJECTS) {
-      throw new Error("commit graph too large");
-    }
-    const commit = await getCommitData(bucket, sha);
-    if (!commit)
-      throw new Error("branch target is not a valid commit");
-    await validateTreeClosure(bucket, commit.tree, visitedTrees, isPublished);
-    commits.push(...commit.parents);
-  }
+function isStale(doc, commands) {
+  const refs = new Map(doc.refs.map((ref) => [ref.name, ref.sha]));
+  return commands.some((command) => (refs.get(command.name) ?? ZERO_OID) !== command.oldSha);
 }
 function nextRefsDoc(current, commands) {
   const refs = new Map(current.refs.map((ref) => [ref.name, ref.sha]));
@@ -2125,15 +3668,11 @@ async function handleReceivePack(bucket, repo, requestBody, hooks) {
   if (!receive.capabilities.has("report-status")) {
     return receiveResponse(receive.commands, "report-status capability required");
   }
-  const snapshot = await readRepoRefsSnapshot(bucket, repo);
+  let snapshot = await readRepoRefsSnapshot(bucket, repo);
   if (!snapshot)
     return receiveResponse(receive.commands, "repository not found");
-  const current = snapshot.doc;
-  const currentRefs = new Map(current.refs.map((ref) => [ref.name, ref.sha]));
-  for (const command of receive.commands) {
-    if ((currentRefs.get(command.name) ?? ZERO_OID) !== command.oldSha) {
-      return receiveResponse(receive.commands, "stale ref value");
-    }
+  if (isStale(snapshot.doc, receive.commands)) {
+    return receiveResponse(receive.commands, "stale ref value");
   }
   const forceAllowed = new Set;
   if (hooks?.authorizeRef) {
@@ -2153,66 +3692,56 @@ async function handleReceivePack(bucket, repo, requestBody, hooks) {
       }
     }
   }
-  let published;
-  const isPublished = async (sha) => {
-    published ??= collectReachableObjects(objectStore, [...currentRefs.values()], new Set).then((shas) => new Set(shas));
-    return (await published).has(sha);
-  };
-  const validatedTagObjects = new Set;
-  let remainingTagObjects = MAX_REACHABLE_OBJECTS;
+  const changes = receive.commands.filter(({ newSha }) => newSha !== ZERO_OID);
+  let packsMerged = false;
   try {
-    if (receive.pack.length > 0) {
-      if (receive.pack.length < 4 || new TextDecoder().decode(receive.pack.subarray(0, 4)) !== "PACK") {
-        throw new Error("missing PACK payload");
-      }
-      const objects = await readPack(receive.pack, {
-        resolveExternalBase: async (sha) => (await getObject(objectStore, sha))?.content ?? null
-      });
-      for (const object of objects) {
-        if (object.type !== "tree")
-          continue;
-        try {
-          assertCanonicalTree(object.content);
-        } catch (error) {
-          if (!await objectExists(objectStore, object.sha))
-            throw error;
-        }
-      }
-      for (const object of objects) {
-        const storedSha = await putObject(objectStore, object.type, object.content);
-        if (storedSha !== object.sha)
-          throw new Error("object id mismatch");
-      }
+    if (receive.pack.length > 0 && new TextDecoder().decode(receive.pack.subarray(0, 4)) !== "PACK") {
+      throw new Error("missing PACK payload");
     }
-    for (const command of receive.commands) {
-      if (command.newSha === ZERO_OID)
-        continue;
-      if (!await objectExists(objectStore, command.newSha)) {
-        throw new Error("new ref target is missing");
-      }
-      if (command.name.startsWith("refs/heads/")) {
-        await validateCommitClosure(objectStore, command.newSha, isPublished);
-        if (command.oldSha !== ZERO_OID && !await isAncestor(objectStore, command.oldSha, command.newSha) && !forceAllowed.has(command.name)) {
-          throw new Error("non-fast-forward branch update");
-        }
-      } else if (command.name.startsWith("refs/tags/")) {
-        const reachable = await collectReachableObjects(objectStore, [command.newSha], validatedTagObjects, { maxObjects: remainingTagObjects });
-        remainingTagObjects -= reachable.length;
-        for (const sha of reachable)
-          validatedTagObjects.add(sha);
-      }
+    if (changes.length > 0) {
+      packsMerged = await storePush(objectStore, {
+        pack: receive.pack,
+        refs: changes.map(({ name, oldSha, newSha }) => ({
+          name,
+          oldId: oldSha === ZERO_OID ? null : oldSha,
+          newId: newSha,
+          mayRewrite: forceAllowed.has(name)
+        })),
+        shallow: receive.shallow,
+        currentTips: snapshot.doc.refs.map((ref) => ref.sha)
+      });
     }
   } catch (error) {
     return receiveResponse(receive.commands, error instanceof Error ? error.message : "pack rejected");
   }
-  const written = await writeRepoRefs(bucket, repo, nextRefsDoc(current, receive.commands), snapshot.etag);
-  if (!written) {
-    return receiveResponse(receive.commands, "concurrent ref update");
+  for (let attempt = 1;; attempt++) {
+    const written = await writeRepoRefs(bucket, repo, nextRefsDoc(snapshot.doc, receive.commands), snapshot.etag);
+    if (written)
+      break;
+    if (changes.length === 0 || attempt === MAX_REF_UPDATE_ATTEMPTS) {
+      return receiveResponse(receive.commands, "concurrent ref update");
+    }
+    await pause(attempt);
+    snapshot = await readRepoRefsSnapshot(bucket, repo);
+    if (!snapshot) {
+      return receiveResponse(receive.commands, "repository not found");
+    }
+    if (snapshot.doc.refs.length === 0) {
+      return receiveResponse(receive.commands, "concurrent ref update");
+    }
+    if (isStale(snapshot.doc, receive.commands)) {
+      return receiveResponse(receive.commands, "stale ref value");
+    }
   }
   if (hooks?.onApplied) {
     try {
       await hooks.onApplied(receive.commands);
     } catch {}
+  }
+  if (packsMerged) {
+    await removeUnusedPacks(objectStore).catch(() => {
+      return;
+    });
   }
   return receiveResponse(receive.commands);
 }
@@ -3866,7 +5395,7 @@ async function handleMcp(request, env, interfaceUserInfoFetch) {
     return jsonRpcResult(body.id, {
       protocolVersion: MCP_PROTOCOL_VERSION,
       capabilities: { tools: {} },
-      serverInfo: { name: "takos-git", version: "0.7.0" }
+      serverInfo: { name: "takos-git", version: "0.8.0" }
     });
   }
   if (body.method === "notifications/initialized")
@@ -6661,7 +8190,7 @@ async function assertChangedTreesWellFormed(bucket, baseTreeSha, headTreeSha) {
 
 // src/git/merge-base.ts
 var DEFAULT_MAX_WALK = 1e5;
-async function isAncestor2(store, ancestorSha, descendantSha, limits = {}) {
+async function isAncestor(store, ancestorSha, descendantSha, limits = {}) {
   if (ancestorSha === descendantSha)
     return true;
   const maxWalk = limits.maxWalk ?? DEFAULT_MAX_WALK;
@@ -6676,10 +8205,7 @@ async function isAncestor2(store, ancestorSha, descendantSha, limits = {}) {
       throw new Error("commit graph too large");
     if (sha === ancestorSha)
       return true;
-    const commit = await getCommitData(store, sha);
-    if (!commit)
-      continue;
-    for (const parent of commit.parents) {
+    for (const parent of await getCommitParents(store, sha) ?? []) {
       if (!visited.has(parent))
         queue.push(parent);
     }
@@ -6697,10 +8223,7 @@ async function findMergeBase(store, shaA, shaB, limits = {}) {
     ancestorsA.add(sha);
     if (ancestorsA.size > maxWalk)
       throw new Error("commit graph too large");
-    const commit = await getCommitData(store, sha);
-    if (commit)
-      for (const parent of commit.parents)
-        queueA.push(parent);
+    queueA.push(...await getCommitParents(store, sha) ?? []);
   }
   const visitedB = new Set;
   const queueB = [shaB];
@@ -6713,10 +8236,7 @@ async function findMergeBase(store, shaA, shaB, limits = {}) {
       throw new Error("commit graph too large");
     if (ancestorsA.has(sha))
       return sha;
-    const commit = await getCommitData(store, sha);
-    if (commit)
-      for (const parent of commit.parents)
-        queueB.push(parent);
+    queueB.push(...await getCommitParents(store, sha) ?? []);
   }
   return null;
 }
@@ -6732,10 +8252,7 @@ async function countCommitsTo(store, fromSha, stopAtSha, maxWalk) {
     if (visited.size > maxWalk)
       throw new Error("commit graph too large");
     count++;
-    const commit = await getCommitData(store, sha);
-    if (commit)
-      for (const parent of commit.parents)
-        queue.push(parent);
+    queue.push(...await getCommitParents(store, sha) ?? []);
   }
   return count;
 }
@@ -6762,10 +8279,7 @@ async function commitReachableFromTips(store, tips, targetSha, limits = {}) {
       throw new Error("commit graph too large");
     if (sha === targetSha)
       return true;
-    const commit = await getCommitData(store, sha);
-    if (!commit)
-      continue;
-    for (const parent of commit.parents) {
+    for (const parent of await getCommitParents(store, sha) ?? []) {
       if (!visited.has(parent))
         queue.push(parent);
     }
@@ -11327,7 +12841,7 @@ async function performMerge(params) {
   if (baseSha !== params.checkedRefs.baseSha || headSha !== params.checkedRefs.headSha) {
     return fail(409, "ref_conflict", "Head or base changed after merge checks. Reload before continuing.");
   }
-  if (await isAncestor2(objects, headSha, baseSha)) {
+  if (await isAncestor(objects, headSha, baseSha)) {
     return commitMerge({ db, bucket, repo: repoKey, pr, receipt: {
       repoId: pr.repoId,
       issueId: pr.issueId,
@@ -11342,7 +12856,7 @@ async function performMerge(params) {
       advanced: false
     } });
   }
-  const canFastForward = await isAncestor2(objects, baseSha, headSha);
+  const canFastForward = await isAncestor(objects, baseSha, headSha);
   if (canFastForward) {
     const [baseCommit, headCommit] = await Promise.all([
       getCommitData(objects, baseSha),
@@ -13090,6 +14604,57 @@ function registerReleaseRoutes(registry) {
   registry.registerAll(releaseRoutes);
 }
 
+// src/git/copy-objects.ts
+async function copyReachable(source, target, tips, haves) {
+  const from = await source.packs.index();
+  const graph = new ObjectGraph(source, from);
+  const seen = new Marks;
+  await graph.walk([...haves].map((id) => from.internId(id)), seen, { onMissing: () => {
+    return;
+  }, limitDepth: false });
+  const wanted = await graph.walk([...tips].map((id) => from.internId(id)), seen);
+  const included = new Marks;
+  for (const ordinal of wanted)
+    included.add(ordinal);
+  const to = await target.packs.index();
+  const isNew = (ordinal) => {
+    const known = to.ordinal(from.id(ordinal));
+    return known < 0 || !to.isAvailable(known);
+  };
+  const writer = new PackWriter(target, to);
+  let copied = 0;
+  const packed = from.objectsByPack((ordinal) => included.has(ordinal));
+  for (const ordinals of packed.values()) {
+    for (const ordinal of ordinals) {
+      const chain = [];
+      let next = ordinal;
+      while (next >= 0 && included.has(next) && isNew(next)) {
+        chain.push(next);
+        next = from.base(next);
+      }
+      while (chain.length > 0) {
+        const object = chain.pop();
+        const base = from.base(object);
+        const isDelta = base >= 0 && !isNew(base);
+        const entry = isDelta || base < 0 ? await source.packs.entry(from, object) : await encodePackEntry(from.type(object), await source.packs.content(from, object));
+        await writer.add(to.copyFrom(from, object, isDelta), [entry]);
+        copied += 1;
+      }
+    }
+  }
+  const loose = wanted.filter((n) => !from.isStored(n) && isNew(n));
+  for await (const [ordinal, entry] of graph.entries(loose)) {
+    if (!entry)
+      throw graph.missing(ordinal);
+    await writer.add(to.copyFrom(from, ordinal, false), [entry]);
+    copied += 1;
+  }
+  await writer.finish();
+  if (writer.added.size > 0)
+    await target.packs.save(writer.added);
+  return copied;
+}
+
 // src/features/forks/service.ts
 var REPO_SELECT2 = `
   SELECT r.id, r.owner_id, r.name, r.storage_key, r.description, r.visibility,
@@ -13185,20 +14750,7 @@ function toRepositoryDtoFull(row, parentFullName, originBase) {
   };
 }
 async function copyReachableObjects(bucket, fromStorageKey, toStorageKey, tips, haves = new Set) {
-  const src = repositoryObjectStore(bucket, fromStorageKey);
-  const dst = repositoryObjectStore(bucket, toStorageKey);
-  let copied = 0;
-  for (const sha of await collectReachableObjects(src, tips, haves)) {
-    const key = getObjectKey(sha);
-    if (await dst.head(key))
-      continue;
-    const body = await src.get(key);
-    if (!body)
-      continue;
-    await dst.put(key, new Uint8Array(await body.arrayBuffer()));
-    copied += 1;
-  }
-  return copied;
+  return copyReachable(repositoryObjectStore(bucket, fromStorageKey), repositoryObjectStore(bucket, toStorageKey), tips, haves);
 }
 function refKind(name) {
   if (name.startsWith("refs/heads/"))
@@ -13308,7 +14860,7 @@ async function syncFork(bucket, db, fork, branch) {
   }
   const upstreamStore = repositoryObjectStore(bucket, upstream.storageKey);
   if (forkTip !== null) {
-    const ff = await isAncestor2(upstreamStore, forkTip, upstreamTip);
+    const ff = await isAncestor(upstreamStore, forkTip, upstreamTip);
     if (!ff)
       return { ok: false, code: "diverged" };
   }
@@ -13362,10 +14914,7 @@ async function countAhead(store, baseSha, headSha) {
     if (visited.size > 1e5)
       break;
     count += 1;
-    const commit = await getCommitData(store, sha);
-    if (commit)
-      for (const parent of commit.parents)
-        queue.push(parent);
+    queue.push(...await getCommitParents(store, sha) ?? []);
   }
   return count;
 }

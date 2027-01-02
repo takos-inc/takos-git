@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — Push and clone ordinary repositories
+## v0.8.0 — Push and clone ordinary repositories
 
 - A push stores its objects in Git packs. Pushing or cloning a repository of 2,500
   objects takes fewer than ten calls to the bucket; it took 5,000 to 12,500. What a
