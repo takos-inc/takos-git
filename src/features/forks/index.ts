@@ -22,7 +22,6 @@ export {
 export {
   forkRepository,
   syncFork,
-  copyRepoObjects,
   copyReachableObjects,
   listForkChildren,
   forkNetworkRoot,

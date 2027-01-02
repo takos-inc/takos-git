@@ -19,8 +19,8 @@
 
 import type { DbClient } from "../../db/index.ts";
 import { findMergeBase, isAncestor } from "../../git/merge-base.ts";
-import { getCommitData, getObjectKey } from "../../git/object-store.ts";
-import { collectReachableObjects } from "../../git/reachability.ts";
+import { copyReachable } from "../../git/copy-objects.ts";
+import { getCommitParents } from "../../git/object-store.ts";
 import {
   deleteRepo,
   readRepoRefs,
@@ -229,42 +229,12 @@ export function toRepositoryDtoFull(
 // ============================================================================
 
 /**
- * Copy every git object from `fromStorageKey`'s repo prefix into
- * `toStorageKey`'s. Objects are content-addressed, so an existing object at the
- * destination (head hit) is skipped — the copy is idempotent and safe to retry.
- */
-export async function copyRepoObjects(
-  bucket: ObjectStoreBinding,
-  fromStorageKey: string,
-  toStorageKey: string,
-): Promise<number> {
-  const src = repositoryObjectStore(bucket, fromStorageKey);
-  const dst = repositoryObjectStore(bucket, toStorageKey);
-  let copied = 0;
-  let cursor: string | undefined;
-  do {
-    const page = await src.list({
-      limit: 1000,
-      ...(cursor ? { cursor } : {}),
-    });
-    for (const { key } of page.objects) {
-      if (await dst.head(key)) continue;
-      const body = await src.get(key);
-      if (!body) continue;
-      await dst.put(key, new Uint8Array(await body.arrayBuffer()));
-      copied += 1;
-    }
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor);
-  return copied;
-}
-
-/**
- * Copy only the objects reachable from `tips` (minus `haves`), instead of the
- * whole source prefix. Used by initial forks and upstream sync: a whole-prefix copy would hand the
- * fork owner every object in the upstream — including history only reachable from
- * branches and pull requests the sync never named — for one branch's worth of
- * fast-forward. Same head-hit skip as `copyRepoObjects`, so it stays idempotent.
+ * Copy only the objects reachable from `tips` (minus what `haves` reach), instead
+ * of the whole source repository. Used by initial forks and upstream sync: a
+ * whole copy would hand the fork owner every object in the upstream — including
+ * history only reachable from branches and pull requests the sync never named —
+ * for one branch's worth of fast-forward. Objects that the fork has in its packs
+ * are left out, so it stays idempotent.
  */
 export async function copyReachableObjects(
   bucket: ObjectStoreBinding,
@@ -273,18 +243,12 @@ export async function copyReachableObjects(
   tips: readonly string[],
   haves: ReadonlySet<string> = new Set<string>(),
 ): Promise<number> {
-  const src = repositoryObjectStore(bucket, fromStorageKey);
-  const dst = repositoryObjectStore(bucket, toStorageKey);
-  let copied = 0;
-  for (const sha of await collectReachableObjects(src, tips, haves)) {
-    const key = getObjectKey(sha);
-    if (await dst.head(key)) continue;
-    const body = await src.get(key);
-    if (!body) continue;
-    await dst.put(key, new Uint8Array(await body.arrayBuffer()));
-    copied += 1;
-  }
-  return copied;
+  return copyReachable(
+    repositoryObjectStore(bucket, fromStorageKey),
+    repositoryObjectStore(bucket, toStorageKey),
+    tips,
+    haves,
+  );
 }
 
 // ============================================================================
@@ -589,8 +553,7 @@ async function countAhead(
     visited.add(sha);
     if (visited.size > 100_000) break;
     count += 1;
-    const commit = await getCommitData(store, sha);
-    if (commit) for (const parent of commit.parents) queue.push(parent);
+    queue.push(...((await getCommitParents(store, sha)) ?? []));
   }
   return count;
 }
