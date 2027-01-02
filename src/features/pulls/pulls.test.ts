@@ -13,11 +13,12 @@ import {
 import type { OAuthFetch } from "../../browser-auth.ts";
 import { repositoryObjectStore } from "../../git/repo-object-store.ts";
 import { readRepoRefs, writeRepoRefs } from "../../git/refs-store.ts";
-import { putBlob, putCommit, putObject, getCommitData } from "../../git/object-store.ts";
+import { getObjectKey, putBlob, putCommit, putObject, getCommitData } from "../../git/object-store.ts";
 import { concatBytes, hexToBytes } from "../../git/sha1.ts";
 import { buildTreeFromPaths, flattenTree } from "../../git/tree-ops.ts";
 import type { GitSignature } from "../../git/git-objects.ts";
 import type { ObjectStoreBinding } from "../../git/types.ts";
+import { codePoints, compileGlob, matchesGlob } from "../../glob-match.ts";
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -942,6 +943,97 @@ describe("pulls: branch protection at merge", () => {
       expect(((await blocked.json()) as { error: { code: string } }).error.code).toBe("code_owner_review_required");
     }
     expect((await merge("unowned", `docs/${name}`)).status).toBe(200);
+  });
+
+  /** `main` with this CODEOWNERS, and rules for it that require a code owner. */
+  async function setupCodeOwners(codeOwners: string, rules: ReadonlyArray<{ pattern: string; dismissStale?: 0 | 1 }>) {
+    const fx = await setupRepo();
+    const bucket = fx.handle.env.BUCKET as ObjectStoreBinding;
+    const objects = repositoryObjectStore(bucket, fx.repo);
+    const base = await addCommit(objects, fx.c0, [{ path: "CODEOWNERS", content: codeOwners }], "owners\n");
+    await setBranch(bucket, fx.repo, "main", base);
+    const repoId = (await fx.handle.db.queryOne<{ id: string }>(
+      `SELECT id FROM repositories WHERE storage_key = 'alice/web'`,
+    ))!.id;
+    const now = fx.handle.db.now();
+    for (const rule of rules) {
+      await fx.handle.db.run(
+        `INSERT INTO branch_protection_rules
+           (id, repo_id, pattern, dismiss_stale_reviews, require_code_owner, enforce_admins, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 1, 1, ?, ?)`,
+        [fx.handle.db.id(), repoId, rule.pattern, rule.dismissStale ?? 0, now, now],
+      );
+    }
+    const merge = async (branch: string, paths: readonly string[]) => {
+      await setBranch(bucket, fx.repo, branch, await addCommit(objects, base, paths.map((path) => ({ path, content: "x\n" })), "change\n"));
+      const created = await dispatch(
+        fx.reg,
+        jsonRequest("POST", "/api/v1/repos/alice/web/pulls", { title: branch, head: branch, base: "main" }, "taksrv_alice_w"),
+        fx.handle.env,
+      );
+      const { pull_request: pull } = (await created.json()) as { pull_request: { number: number } };
+      const response = await dispatch(
+        fx.reg,
+        jsonRequest("POST", `/api/v1/repos/alice/web/pulls/${pull.number}/merge`, { merge_method: "merge" }, "taksrv_alice_w"),
+        fx.handle.env,
+      );
+      const body = (await response.json()) as { error?: { code: string; message: string } };
+      return { status: response.status, error: body.error };
+    };
+    const mainSha = async () =>
+      (await readRepoRefs(bucket, fx.repo)).refs.find((ref) => ref.name === "refs/heads/main")!.sha;
+    return { fx, objects, base, merge, mainSha };
+  }
+
+  test("a CODEOWNERS file that takes too much work refuses the merge, and a smaller change passes", async () => {
+    // No path has an owner, so only the work can refuse this merge.
+    const pattern = `*b${"*a".repeat(50)}*`;
+    const name = (index: number) => `${"a".repeat(95)}${String(index).padStart(5, "0")}`;
+    const work = { left: Number.MAX_SAFE_INTEGER };
+    expect(matchesGlob(compileGlob(pattern), codePoints(name(0)), work)).toBe(false);
+    const perComparison = Number.MAX_SAFE_INTEGER - work.left;
+    const rules = 1_000;
+    const files = 500_000_000 / (rules * perComparison);
+    expect(files).toBeGreaterThan(50);
+
+    const repo = await setupCodeOwners(`${pattern} @sub-bob\n`.repeat(rules), [{ pattern: "main" }]);
+    const names = (count: number) => Array.from({ length: count }, (_, index) => name(index));
+    const refused = await repo.merge("large", names(Math.ceil(files)));
+    expect(refused).toEqual({
+      status: 403,
+      error: expect.objectContaining({
+        code: "codeowners_too_large",
+        message: expect.stringMatching(/Shorten CODEOWNERS .* or split the change/u),
+      }),
+    });
+    expect(await repo.mainSha()).toBe(repo.base);
+    expect(await repo.merge("small", names(Math.floor(files) - 1))).toEqual({ status: 200, error: undefined });
+  }, 180_000);
+
+  test("1,000 CODEOWNERS patterns with wildcards and 3,000 changed files are within the limit", async () => {
+    const patterns = Array.from({ length: 1_000 }, (_, index) => `**/component-${index}/src/**/*.ts @sub-bob\n`);
+    const paths = Array.from({ length: 3_000 }, (_, index) => `services/component-${1_000 + index % 50}/src/f${index}.ts`);
+    const repo = await setupCodeOwners(patterns.join(""), [{ pattern: "main" }]);
+    expect(await repo.merge("large", paths)).toEqual({ status: 200, error: undefined });
+  }, 180_000);
+
+  test("several rules for one branch evaluate CODEOWNERS once", async () => {
+    const codeOwners = "/docs/ @sub-bob\n";
+    const repo = await setupCodeOwners(codeOwners, [
+      { pattern: "main" }, { pattern: "mai*" }, { pattern: "**", dismissStale: 1 },
+    ]);
+    const sha = await putBlob(repo.objects, new TextEncoder().encode(codeOwners));
+    const bucket = repo.fx.handle.env.BUCKET as ObjectStoreBinding;
+    const read = bucket.get.bind(bucket);
+    let reads = 0;
+    bucket.get = ((key: string, ...rest: []) => {
+      if (key.endsWith(getObjectKey(sha))) reads += 1;
+      return read(key, ...rest);
+    }) as ObjectStoreBinding["get"];
+    expect((await repo.merge("owned", ["docs/index.md"])).error?.code).toBe("code_owner_review_required");
+    reads = 0;
+    expect((await repo.merge("unowned", ["src/index.ts"])).status).toBe(200);
+    expect(reads).toBe(1);
   });
 
   test("require_code_owner ignores teams without writer+ access to the repository", async () => {

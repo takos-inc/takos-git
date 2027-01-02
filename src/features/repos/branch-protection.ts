@@ -13,6 +13,13 @@ import { json, errorResponse } from "./http.ts";
 import { csrfGuard, requireRepoAccess } from "./identity.ts";
 
 const MAX_BODY_BYTES = 32 * 1024;
+/**
+ * Every push and merge compares the branch with all rules of its repository. The
+ * slowest pattern of 255 characters took 0.5 ms for the longest branch name, so
+ * the rules take at most 50 ms for one branch. A repository that had more rules
+ * before this limit keeps them all in force and can edit and delete them.
+ */
+const MAX_BRANCH_RULES = 100;
 
 interface RuleRow {
   id: string;
@@ -140,12 +147,15 @@ const putRule: Route["handler"] = async (ctx) => {
   const body = await readJson(ctx.request);
   if (!body) return errorResponse(400, "invalid_body", "Invalid request body.");
   const now = ctx.db!.now();
-  await ctx.db!.run(
+  // One statement counts and inserts, so parallel requests cannot pass the limit.
+  const written = await ctx.db!.run(
     `INSERT INTO branch_protection_rules
        (id, repo_id, pattern, required_reviews, dismiss_stale_reviews, require_code_owner,
         required_status_checks, strict_status_checks, enforce_admins, restrict_push,
         push_allowlist, allow_force_push, allow_deletions, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      WHERE (SELECT COUNT(*) FROM branch_protection_rules WHERE repo_id = ?) < ?
+         OR EXISTS (SELECT 1 FROM branch_protection_rules WHERE repo_id = ? AND pattern = ?)
      ON CONFLICT(repo_id, pattern) DO UPDATE SET
         required_reviews = excluded.required_reviews,
         dismiss_stale_reviews = excluded.dismiss_stale_reviews,
@@ -174,8 +184,19 @@ const putRule: Route["handler"] = async (ctx) => {
       bool01(body.allowDeletions),
       now,
       now,
+      access.repo.id,
+      MAX_BRANCH_RULES,
+      access.repo.id,
+      pattern,
     ],
   );
+  if (Number(written.meta.changes ?? 0) === 0) {
+    return errorResponse(
+      409,
+      "branch_rule_limit",
+      `This repository already has ${MAX_BRANCH_RULES} branch protection rules. Delete one, or cover several branches with one pattern.`,
+    );
+  }
   const row = await ctx.db!.queryOne<RuleRow>(
     `SELECT * FROM branch_protection_rules WHERE repo_id = ? AND pattern = ? LIMIT 1`,
     [access.repo.id, pattern],

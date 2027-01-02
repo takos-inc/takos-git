@@ -17,7 +17,15 @@ import { getBlob, getCommitData } from "../../git/object-store.ts";
 import { repositoryObjectStore } from "../../git/repo-object-store.ts";
 import { getEntryAtPath } from "../../git/tree-ops.ts";
 import type { ObjectStoreBinding } from "../../git/types.ts";
-import { globMatch } from "../../glob-match.ts";
+import {
+  codePoints,
+  compileGlob,
+  globMatch,
+  GlobWorkError,
+  matchesGlob,
+  type Glob,
+  type GlobWork,
+} from "../../glob-match.ts";
 
 interface ProtectionRuleRow {
   pattern: string;
@@ -105,6 +113,12 @@ export async function evaluateMergeProtection(
     }
   }
 
+  // Which changed paths have owners depends on the two commits alone, and who
+  // approved them on the rule's view of old approvals. Several rules can match
+  // one branch: find both out once.
+  let ownership: Promise<Ownership> | undefined;
+  const ownerReviews = new Map<number, MergeProtectionResult>();
+
   for (const rule of matching) {
     const adminBypass = rule.enforce_admins === 0 && roleAtLeast(role, "maintainer");
     if (adminBypass) continue;
@@ -176,14 +190,18 @@ export async function evaluateMergeProtection(
         };
       }
       if (rule.require_code_owner === 1) {
-        const owners = await evaluateCodeOwners(
-          db,
-          repoId,
-          context,
-          headSha,
-          verdicts.approvedReviewerIds,
-        );
-        if (!owners.ok) return owners.result;
+        let review = ownerReviews.get(rule.dismiss_stale_reviews);
+        if (!review) {
+          ownership ??= readOwnership(context, headSha);
+          review = await evaluateCodeOwners(
+            db,
+            repoId,
+            await ownership,
+            verdicts.approvedReviewerIds,
+          );
+          ownerReviews.set(rule.dismiss_stale_reviews, review);
+        }
+        if (!review.ok) return review;
       }
     }
 
@@ -385,9 +403,22 @@ const CODEOWNERS_PATHS = [
 const MAX_CODEOWNERS_BYTES = 256 * 1024;
 const MAX_CODEOWNERS_RULES = 2_000;
 const MAX_CODEOWNER_DIFF_FILES = 10_000;
+/**
+ * Steps for comparing all patterns with all changed paths of one merge. A Worker
+ * cannot measure its own time, so the work is counted. A step took at most 2.5
+ * ns, in Bun and in V8, for the slowest patterns found: this is about one second.
+ * 1,000 patterns and 3,000 paths of 40 characters take 2 million steps when most
+ * patterns name a directory or a file, and 36 million when every one of them
+ * starts with a wildcard.
+ */
+const MAX_CODEOWNERS_WORK = 500_000_000;
+/** Steps for reading one character of a path. */
+const PATH_CHARACTER_STEPS = 2;
 
 interface CodeOwnerRule {
-  readonly pattern: string;
+  readonly glob: Glob;
+  /** A pattern without a directory is compared with the file name alone. */
+  readonly fileName: boolean;
   readonly owners: readonly string[];
 }
 
@@ -417,7 +448,7 @@ async function readCodeOwnerRules(
         .filter((field) => field.startsWith("@") && field.length > 1)
         .map((field) => field.slice(1));
       if (owners.length === 0) continue;
-      rules.push({ pattern, owners });
+      rules.push({ ...codeOwnerGlob(pattern), owners });
       if (rules.length > MAX_CODEOWNERS_RULES) {
         throw new Error("CODEOWNERS has too many rules");
       }
@@ -427,23 +458,29 @@ async function readCodeOwnerRules(
   return null;
 }
 
-function codeOwnerGlob(pattern: string, path: string): boolean {
+function codeOwnerGlob(pattern: string): Pick<CodeOwnerRule, "glob" | "fileName"> {
   let normalized = pattern.replace(/^\/+/u, "");
   if (normalized.endsWith("/")) normalized += "**";
-  const basenameOnly = !normalized.includes("/");
-  const candidate = basenameOnly ? (path.split("/").pop() ?? path) : path;
-  return globMatch(normalized, candidate, { optionalDirectories: true });
+  return {
+    glob: compileGlob(normalized, { optionalDirectories: true }),
+    fileName: !normalized.includes("/"),
+  };
 }
 
+/** The owners in the last rule that matches the path. */
 function ownersForPath(
   rules: readonly CodeOwnerRule[],
   path: string,
+  work: GlobWork,
 ): readonly string[] {
-  let owners: readonly string[] = [];
-  for (const rule of rules) {
-    if (codeOwnerGlob(rule.pattern, path)) owners = rule.owners;
+  work.left -= path.length * PATH_CHARACTER_STEPS;
+  const full = codePoints(path);
+  const fileName = codePoints(path.slice(path.lastIndexOf("/") + 1));
+  for (let index = rules.length - 1; index >= 0; index -= 1) {
+    const rule = rules[index];
+    if (matchesGlob(rule.glob, rule.fileName ? fileName : full, work)) return rule.owners;
   }
-  return owners;
+  return [];
 }
 
 /**
@@ -518,27 +555,26 @@ async function approvedOwnerAliases(
   return { subjects, aliases };
 }
 
-async function evaluateCodeOwners(
-  db: DbClient,
-  repoId: string,
+type Ownership =
+  | {
+      readonly ok: true;
+      /** Every changed path that has owners. */
+      readonly paths: readonly { readonly path: string; readonly owners: readonly string[] }[];
+    }
+  | Extract<MergeProtectionResult, { readonly ok: false }>;
+
+async function readOwnership(
   context: MergeProtectionContext,
   headSha: string,
-  approvedReviewerIds: ReadonlySet<string>,
-): Promise<
-  | { readonly ok: true }
-  | { readonly ok: false; readonly result: MergeProtectionResult }
-> {
+): Promise<Ownership> {
   try {
     const objects = repositoryObjectStore(context.bucket, context.repoKey);
     const rules = await readCodeOwnerRules(objects, context.baseSha);
     if (!rules) {
       return {
         ok: false,
-        result: {
-          ok: false,
-          code: "codeowners_missing",
-          message: "This branch requires code-owner review but has no CODEOWNERS file.",
-        },
+        code: "codeowners_missing",
+        message: "This branch requires code-owner review but has no CODEOWNERS file.",
       };
     }
     const [baseCommit, headCommit] = await Promise.all([
@@ -550,44 +586,72 @@ async function evaluateCodeOwners(
       maxEntries: MAX_CODEOWNER_DIFF_FILES,
       maxDepth: 50,
     });
-    const paths = new Set<string>();
+    const changed = new Set<string>();
     for (const entry of diff) {
-      paths.add(entry.path);
-      if (entry.oldPath) paths.add(entry.oldPath);
+      changed.add(entry.path);
+      if (entry.oldPath) changed.add(entry.oldPath);
     }
+    const work: GlobWork = { left: MAX_CODEOWNERS_WORK };
+    const paths: { path: string; owners: readonly string[] }[] = [];
+    for (const path of changed) {
+      const owners = ownersForPath(rules, path, work);
+      if (owners.length > 0) paths.push({ path, owners });
+    }
+    return { ok: true, paths };
+  } catch (error) {
+    if (error instanceof GlobWorkError) {
+      return {
+        ok: false,
+        code: "codeowners_too_large",
+        message:
+          "CODEOWNERS has too many or too long patterns for the files changed here. Shorten CODEOWNERS on the base branch, or split the change into smaller pull requests.",
+      };
+    }
+    return CODEOWNERS_UNREADABLE;
+  }
+}
+
+const CODEOWNERS_UNREADABLE = {
+  ok: false,
+  code: "codeowners_unreadable",
+  message: "CODEOWNERS could not be evaluated safely.",
+} as const;
+
+async function evaluateCodeOwners(
+  db: DbClient,
+  repoId: string,
+  ownership: Ownership,
+  approvedReviewerIds: ReadonlySet<string>,
+): Promise<MergeProtectionResult> {
+  if (!ownership.ok) return ownership;
+  try {
     const identities = await approvedOwnerAliases(db, repoId, approvedReviewerIds);
+    // Paths of the same rule share their list of owners.
+    const approvals = new Map<readonly string[], boolean>();
     const missing: string[] = [];
-    for (const path of paths) {
-      const owners = ownersForPath(rules, path);
-      if (owners.length === 0) continue;
-      const approved = owners.some(
-        (owner) =>
-          identities.subjects.has(owner) ||
-          identities.aliases.has(owner.toLowerCase()),
-      );
+    for (const { path, owners } of ownership.paths) {
+      let approved = approvals.get(owners);
+      if (approved === undefined) {
+        approved = owners.some(
+          (owner) =>
+            identities.subjects.has(owner) ||
+            identities.aliases.has(owner.toLowerCase()),
+        );
+        approvals.set(owners, approved);
+      }
       if (!approved && missing.length < 20) missing.push(path);
     }
     if (missing.length > 0) {
       return {
         ok: false,
-        result: {
-          ok: false,
-          code: "code_owner_review_required",
-          message: "A code owner must approve every owned changed path.",
-          details: { paths: missing },
-        },
+        code: "code_owner_review_required",
+        message: "A code owner must approve every owned changed path.",
+        details: { paths: missing },
       };
     }
     return { ok: true };
   } catch {
-    return {
-      ok: false,
-      result: {
-        ok: false,
-        code: "codeowners_unreadable",
-        message: "CODEOWNERS could not be evaluated safely.",
-      },
-    };
+    return CODEOWNERS_UNREADABLE;
   }
 }
 

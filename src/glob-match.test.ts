@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { globMatch } from "./glob-match.ts";
+import { codePoints, compileGlob, globMatch, GlobWorkError, matchesGlob } from "./glob-match.ts";
 
 /**
  * The expressions that branch rules and CODEOWNERS used before they shared this
@@ -104,6 +104,28 @@ describe("globMatch", () => {
     expect(globMatch("**/a", "a", { optionalDirectories: true })).toBe(true);
     expect(globMatch("", "")).toBe(true);
     expect(globMatch("", "a")).toBe(false);
+  });
+
+  test("counts its steps, and throws instead of guessing when they run out", () => {
+    for (const [pattern, name, matches] of [
+      ["docs/index.md", "docs/index.md", true],
+      ["docs/index.md", "src/index.ts", false],
+      ["docs/**", "docs/a/b.md", true],
+      ["**/b/*.ts", "a/b/c/d.ts", false],
+      [`*b${"*a".repeat(40)}*`, "a".repeat(100), false],
+    ] as const) {
+      const glob = compileGlob(pattern, { optionalDirectories: true });
+      const points = codePoints(name);
+      const counted = { left: 1_000_000 };
+      expect(matchesGlob(glob, points, counted)).toBe(matches);
+      const steps = 1_000_000 - counted.left;
+      expect(steps).toBeGreaterThan(0);
+
+      const exact = { left: steps };
+      expect(matchesGlob(glob, points, exact)).toBe(matches);
+      expect(exact.left).toBe(0);
+      expect(() => matchesGlob(glob, points, { left: steps - 1 })).toThrow(GlobWorkError);
+    }
   });
 
   test("takes time in proportion to the lengths for hostile patterns", () => {

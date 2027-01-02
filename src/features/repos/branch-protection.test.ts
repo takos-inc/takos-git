@@ -175,6 +175,61 @@ describe("branch protection CRUD via router", () => {
     );
     expect(removed.status).toBe(200);
   });
+
+  test("a repository has at most 100 rules; the rules it has can always be changed and deleted", async () => {
+    const handle = makeEnv();
+    const reg = router();
+    for (const name of ["web", "other"]) {
+      await dispatch(
+        reg,
+        jsonRequest("POST", "/api/v1/repos", { owner: "alice", name, visibility: "private" }, "taksrv_alice_w"),
+        handle.env,
+        tokens,
+      );
+    }
+    const request = async (method: string, pattern: string, body?: unknown, repo = "web") => {
+      const response = await dispatch(
+        reg,
+        jsonRequest(method, `/api/v1/repos/alice/${repo}/branch-protection/${pattern}`, body, "taksrv_alice_a"),
+        handle.env,
+        tokens,
+      );
+      return { status: response.status, body: (await response.json()) as Record<string, any> };
+    };
+    const repo = (await resolveRepoRow(handle.db, "alice", "web"))!;
+    const count = async () =>
+      (await handle.db.queryOne<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM branch_protection_rules WHERE repo_id = ?`,
+        [repo.id],
+      ))!.n;
+    for (let index = 0; index < 98; index += 1) await seedRule(handle.db, repo.id, { pattern: `rule-${index}` });
+
+    // Requests at the same time cannot pass the limit together.
+    const together = await Promise.all(["a", "b", "c", "d"].map((pattern) => request("PUT", pattern, {})));
+    expect(together.map(({ status }) => status).sort()).toEqual([200, 200, 409, 409]);
+    expect(await count()).toBe(100);
+    const refused = await request("PUT", "release", { restrictPush: true });
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toMatchObject({
+      code: "branch_rule_limit",
+      message: expect.stringContaining("already has 100 branch protection rules. Delete one"),
+    });
+    expect((await request("PUT", "release", {}, "other")).status).toBe(200);
+
+    // A repository from before the limit: nothing is lost, and nothing is stuck.
+    for (let index = 98; index < 150; index += 1) await seedRule(handle.db, repo.id, { pattern: `rule-${index}` });
+    expect(await count()).toBe(152);
+    const edited = await request("PUT", "rule-149", { restrictPush: true, enforceAdmins: true });
+    expect([edited.status, edited.body.rule.restrictPush]).toEqual([200, true]);
+    const alice = (await handle.db.queryOne<Principal>(`SELECT * FROM principals WHERE subject = 'sub-alice'`))!;
+    const push = (ref: string) =>
+      authorizeRepo(handle.db, browserCtx(alice), "alice", "web", "contents.write", { ref });
+    expect((await push("refs/heads/rule-149")).allow).toBe(false);
+    expect((await push("refs/heads/free")).allow).toBe(true);
+    expect((await request("DELETE", "rule-149")).status).toBe(200);
+    expect(await count()).toBe(151);
+    expect((await request("PUT", "release", {})).status).toBe(409);
+  });
 });
 
 describe("checkBranchProtection enforcement (via authorizeRepo)", () => {
