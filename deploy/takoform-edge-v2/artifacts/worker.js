@@ -116,14 +116,24 @@ var MAX_GIT_COMPRESSED_OBJECT_BYTES = 33 * 1024 * 1024;
 var MAX_TAG_OBJECT_BYTES = 64 * 1024;
 var MAX_PACK_BYTES = 48 * 1024 * 1024;
 var MAX_PACK_OBJECTS = 1e5;
-var MAX_PACK_RESTORED_BYTES = 2 * 1024 * 1024 * 1024;
+var PUSH_COST = {
+  request: 60000000,
+  object: 2300,
+  packByte: 11,
+  wholeByte: 1.3,
+  restoredByte: 0.7,
+  deltaByte: 9,
+  externalByte: 8,
+  treeByte: 2
+};
+var MAX_PUSH_COST = 2500000000;
 var MAX_DELTA_DEPTH = 50;
 var MAX_REACHABLE_OBJECTS = 1e5;
 var MAX_INDEXED_OBJECTS = 200000;
 var MAX_TREE_DEPTH = 256;
 var MAX_TAG_PEEL_DEPTH = 10;
 var MAX_UPLOAD_PACK_REQUEST_BYTES = 1024 * 1024;
-var MAX_RECEIVE_PACK_REQUEST_BYTES = 64 * 1024 * 1024;
+var MAX_RECEIVE_PACK_REQUEST_BYTES = MAX_PACK_BYTES + 4 * 1024 * 1024;
 var MAX_PACK_WORKING_BYTES = 88 * 1024 * 1024;
 var PACK_READER_CACHE_BYTES = 8 * 1024 * 1024;
 var STORED_PACK_BYTES = 4 * 1024 * 1024;
@@ -137,134 +147,161 @@ class GitResourceLimitError extends Error {
   }
 }
 
+class PushTooLargeError extends GitResourceLimitError {
+  constructor(message) {
+    super(message);
+    this.name = "PushTooLargeError";
+  }
+}
+
 // src/git/inflate-raw.ts
 var MAX_BITS = 15;
-var LENGTH_BASE = [
-  3,
-  4,
-  5,
-  6,
-  7,
-  8,
-  9,
-  10,
-  11,
-  13,
-  15,
-  17,
-  19,
-  23,
-  27,
-  31,
-  35,
-  43,
-  51,
-  59,
-  67,
-  83,
-  99,
-  115,
-  131,
-  163,
-  195,
-  227,
-  258
-];
-var LENGTH_EXTRA = [
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-  1,
-  1,
-  1,
-  1,
-  2,
-  2,
-  2,
-  2,
-  3,
-  3,
-  3,
-  3,
-  4,
-  4,
-  4,
-  4,
-  5,
-  5,
-  5,
-  5,
-  0
-];
-var DIST_BASE = [
-  1,
-  2,
-  3,
-  4,
-  5,
-  7,
-  9,
-  13,
-  17,
-  25,
-  33,
-  49,
-  65,
-  97,
-  129,
-  193,
-  257,
-  385,
-  513,
-  769,
-  1025,
-  1537,
-  2049,
-  3073,
-  4097,
-  6145,
-  8193,
-  12289,
-  16385,
-  24577
-];
-var DIST_EXTRA = [
-  0,
-  0,
-  0,
-  0,
-  1,
-  1,
-  2,
-  2,
-  3,
-  3,
-  4,
-  4,
-  5,
-  5,
-  6,
-  6,
-  7,
-  7,
-  8,
-  8,
-  9,
-  9,
-  10,
-  10,
-  11,
-  11,
-  12,
-  12,
-  13,
-  13
-];
+var TABLE_BITS = 10;
+var TABLE_ENTRIES = 2048;
+var LONG_COPY = 48;
+var LITERAL = 0 << 8;
+var VALUE = 1 << 8;
+var END = 2 << 8;
+var INVALID = 3 << 8;
+var KIND = 3 << 8;
+function valueEntries(bases, extras) {
+  return bases.map((base, i) => base << 16 | VALUE | extras[i] << 4);
+}
+var LITERAL_ENTRIES = Int32Array.from([
+  ...Array.from({ length: 256 }, (_, byte) => byte << 16 | LITERAL),
+  END,
+  ...valueEntries([
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    13,
+    15,
+    17,
+    19,
+    23,
+    27,
+    31,
+    35,
+    43,
+    51,
+    59,
+    67,
+    83,
+    99,
+    115,
+    131,
+    163,
+    195,
+    227,
+    258
+  ], [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    1,
+    1,
+    2,
+    2,
+    2,
+    2,
+    3,
+    3,
+    3,
+    3,
+    4,
+    4,
+    4,
+    4,
+    5,
+    5,
+    5,
+    5,
+    0
+  ]),
+  INVALID,
+  INVALID
+]);
+var DISTANCE_ENTRIES = Int32Array.from([
+  ...valueEntries([
+    1,
+    2,
+    3,
+    4,
+    5,
+    7,
+    9,
+    13,
+    17,
+    25,
+    33,
+    49,
+    65,
+    97,
+    129,
+    193,
+    257,
+    385,
+    513,
+    769,
+    1025,
+    1537,
+    2049,
+    3073,
+    4097,
+    6145,
+    8193,
+    12289,
+    16385,
+    24577
+  ], [
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    2,
+    2,
+    3,
+    3,
+    4,
+    4,
+    5,
+    5,
+    6,
+    6,
+    7,
+    7,
+    8,
+    8,
+    9,
+    9,
+    10,
+    10,
+    11,
+    11,
+    12,
+    12,
+    13,
+    13
+  ]),
+  INVALID,
+  INVALID
+]);
+var LENGTH_ENTRIES = Int32Array.from({ length: 19 }, (_, i) => i << 16 | VALUE);
 var CLEN_ORDER = [
   16,
   17,
@@ -286,262 +323,304 @@ var CLEN_ORDER = [
   1,
   15
 ];
-function buildHuffman(lengths, n) {
-  const counts = new Int32Array(MAX_BITS + 1);
-  for (let i = 0;i < n; i++) {
-    const len = lengths[i];
-    if (len > MAX_BITS)
-      throw new Error("inflate: code length exceeds 15");
-    counts[len]++;
-  }
-  const offsets = new Int32Array(MAX_BITS + 2);
-  for (let len = 1;len <= MAX_BITS; len++) {
-    offsets[len + 1] = offsets[len] + counts[len];
-  }
-  const symbols = new Int32Array(n);
-  for (let i = 0;i < n; i++) {
-    const len = lengths[i];
-    if (len !== 0)
-      symbols[offsets[len]++] = i;
-  }
-  return { counts, symbols };
-}
+var counts = new Uint16Array(MAX_BITS + 1);
+var places = new Uint16Array(MAX_BITS + 2);
+var sorted = new Uint16Array(288);
 
-class BitReader {
-  buf;
-  bitBuf = 0;
-  bitCnt = 0;
-  pos;
-  constructor(buf, start) {
-    this.buf = buf;
-    this.pos = start;
-  }
-  bits(n) {
-    let bitBuf = this.bitBuf;
-    let bitCnt = this.bitCnt;
-    while (bitCnt < n) {
-      if (this.pos >= this.buf.length) {
-        throw new Error("inflate: unexpected end of input");
+class Table {
+  entries = new Int32Array(TABLE_ENTRIES);
+  mask = 0;
+  fill(lengths, from, count, symbols, allowSingle) {
+    counts.fill(0);
+    for (let i = 0;i < count; i++)
+      counts[lengths[from + i]] += 1;
+    let max = MAX_BITS;
+    while (max > 0 && counts[max] === 0)
+      max -= 1;
+    let left = 1;
+    for (let length = 1;length <= MAX_BITS; length++) {
+      left = left * 2 - counts[length];
+      if (left < 0)
+        throw new Error("inflate: over-subscribed Huffman code");
+    }
+    const entries = this.entries;
+    if (left > 0) {
+      if (!allowSingle || max > 1) {
+        throw new Error("inflate: incomplete Huffman code");
       }
-      bitBuf |= this.buf[this.pos++] << bitCnt;
-      bitCnt += 8;
+      entries.fill(INVALID | 1, 0, 2);
     }
-    const val = bitBuf & (1 << n) - 1;
-    this.bitBuf = bitBuf >>> n;
-    this.bitCnt = bitCnt - n;
-    return val;
-  }
-  decode(h) {
+    places[1] = 0;
+    for (let length = 1;length <= MAX_BITS; length++) {
+      places[length + 1] = places[length] + counts[length];
+    }
+    for (let i = 0;i < count; i++) {
+      const length = lengths[from + i];
+      if (length !== 0)
+        sorted[places[length]++] = i;
+    }
+    const bits = Math.min(Math.max(max, 1), TABLE_BITS);
+    const size = 1 << bits;
+    this.mask = size - 1;
     let code = 0;
-    let first = 0;
     let index = 0;
-    for (let len = 1;len <= MAX_BITS; len++) {
-      code |= this.bits(1);
-      const count = h.counts[len];
-      if (code - count < first)
-        return h.symbols[index + (code - first)];
-      index += count;
-      first += count;
-      first <<= 1;
-      code <<= 1;
+    let prefix = -1;
+    let second = 0;
+    let secondSize = 0;
+    let free = size;
+    for (let length = 1;length <= max; length++) {
+      for (let n = counts[length];n > 0; n--) {
+        const entry = symbols[sorted[index++]] | length;
+        if (length <= bits) {
+          for (let at = code;at < size; at += 1 << length)
+            entries[at] = entry;
+        } else {
+          if ((code & size - 1) !== prefix) {
+            prefix = code & size - 1;
+            let more = length - bits;
+            for (let room = (1 << more) - n;room > 0 && more + bits < max; room = room * 2 - counts[more + bits])
+              more += 1;
+            second = free;
+            secondSize = 1 << more;
+            free += secondSize;
+            entries[prefix] = second << 16 | more << 4;
+          }
+          for (let at = code >> bits;at < secondSize; at += 1 << length - bits) {
+            entries[second + at] = entry;
+          }
+        }
+        let bit = 1 << length - 1;
+        while (code & bit)
+          bit >>= 1;
+        code = bit === 0 ? 0 : (code & bit - 1) + bit;
+      }
     }
-    throw new Error("inflate: invalid Huffman code");
-  }
-  alignToByte() {
-    this.bitBuf >>>= this.bitCnt & 7;
-    this.bitCnt -= this.bitCnt & 7;
-    this.pos -= this.bitCnt >>> 3;
-    this.bitBuf = 0;
-    this.bitCnt = 0;
-  }
-  bytesConsumed(start) {
-    return this.pos - (this.bitCnt >>> 3) - start;
-  }
-  readByteRaw() {
-    if (this.pos >= this.buf.length) {
-      throw new Error("inflate: unexpected end of input");
-    }
-    return this.buf[this.pos++];
   }
 }
+var dynamicLiterals = new Table;
+var dynamicDistances = new Table;
+var codeLengths = new Table;
+var lengthBuffer = new Uint8Array(286 + 30);
+var FIXED_LENGTHS = new Uint8Array(288 + 32).fill(8, 0, 144).fill(9, 144, 256).fill(7, 256, 280).fill(8, 280, 288).fill(5, 288);
+var fixedLiterals = new Table;
+fixedLiterals.fill(FIXED_LENGTHS, 0, 288, LITERAL_ENTRIES, false);
+var fixedDistances = new Table;
+fixedDistances.fill(FIXED_LENGTHS, 288, 32, DISTANCE_ENTRIES, false);
 
-class OutBuffer {
-  maxOutputBytes;
-  data;
-  length = 0;
-  constructor(initialCapacity, maxOutputBytes) {
-    this.maxOutputBytes = maxOutputBytes;
-    this.data = new Uint8Array(Math.min(maxOutputBytes, Math.max(64, initialCapacity)));
-  }
-  ensure(extra) {
-    const needed = this.length + extra;
-    if (needed > this.maxOutputBytes) {
-      throw new Error(`inflate: output exceeds the ${this.maxOutputBytes}-byte limit`);
-    }
-    if (needed <= this.data.length)
-      return;
-    let cap = Math.max(1, this.data.length);
-    while (cap < needed)
-      cap = Math.min(this.maxOutputBytes, cap * 2);
-    const next = new Uint8Array(cap);
-    next.set(this.data.subarray(0, this.length));
-    this.data = next;
-  }
-  push(byte) {
-    this.ensure(1);
-    this.data[this.length++] = byte;
-  }
-  append(src) {
-    this.ensure(src.length);
-    this.data.set(src, this.length);
-    this.length += src.length;
-  }
-  copyBack(dist, len) {
-    if (dist <= 0 || dist > this.length) {
-      throw new Error("inflate: invalid back-reference distance");
-    }
-    this.ensure(len);
-    const data = this.data;
-    let src = this.length - dist;
-    let dst = this.length;
-    for (let i = 0;i < len; i++)
-      data[dst++] = data[src++];
-    this.length = dst;
-  }
-  toUint8Array() {
-    return this.length === this.data.length ? this.data : this.data.slice(0, this.length);
+class OutputLimitError extends Error {
+  constructor(size) {
+    super(`inflate: output exceeds the ${size}-byte limit`);
   }
 }
-var FIXED_LIT = (() => {
-  const lengths = new Uint8Array(288);
-  for (let i = 0;i < 144; i++)
-    lengths[i] = 8;
-  for (let i = 144;i < 256; i++)
-    lengths[i] = 9;
-  for (let i = 256;i < 280; i++)
-    lengths[i] = 7;
-  for (let i = 280;i < 288; i++)
-    lengths[i] = 8;
-  return buildHuffman(lengths, 288);
-})();
-var FIXED_DIST = (() => {
-  const lengths = new Uint8Array(30).fill(5);
-  return buildHuffman(lengths, 30);
-})();
-function inflateBlockData(reader, out, litHuff, distHuff) {
-  for (;; ) {
-    const sym = reader.decode(litHuff);
-    if (sym < 256) {
-      out.push(sym);
-      continue;
-    }
-    if (sym === 256)
-      return;
-    const li = sym - 257;
-    if (li >= LENGTH_BASE.length) {
-      throw new Error("inflate: invalid length symbol");
-    }
-    const len = LENGTH_BASE[li] + reader.bits(LENGTH_EXTRA[li]);
-    const dsym = reader.decode(distHuff);
-    if (dsym >= DIST_BASE.length) {
-      throw new Error("inflate: invalid distance symbol");
-    }
-    const dist = DIST_BASE[dsym] + reader.bits(DIST_EXTRA[dsym]);
-    out.copyBack(dist, len);
-  }
-}
-function inflateDynamicTables(reader) {
-  const hlit = reader.bits(5) + 257;
-  const hdist = reader.bits(5) + 1;
-  const hclen = reader.bits(4) + 4;
-  if (hlit > 286 || hdist > 30) {
-    throw new Error("inflate: dynamic block header out of range");
-  }
-  const clenLengths = new Uint8Array(19);
-  for (let i = 0;i < hclen; i++) {
-    clenLengths[CLEN_ORDER[i]] = reader.bits(3);
-  }
-  const clenHuff = buildHuffman(clenLengths, 19);
-  const total = hlit + hdist;
-  const lengths = new Uint8Array(total);
-  let i = 0;
-  while (i < total) {
-    const sym = reader.decode(clenHuff);
-    if (sym < 16) {
-      lengths[i++] = sym;
-    } else if (sym === 16) {
-      if (i === 0)
-        throw new Error("inflate: repeat with no previous length");
-      const prev = lengths[i - 1];
-      let repeat = reader.bits(2) + 3;
-      while (repeat-- > 0 && i < total)
-        lengths[i++] = prev;
-    } else if (sym === 17) {
-      let repeat = reader.bits(3) + 3;
-      while (repeat-- > 0 && i < total)
-        lengths[i++] = 0;
-    } else {
-      let repeat = reader.bits(7) + 11;
-      while (repeat-- > 0 && i < total)
-        lengths[i++] = 0;
-    }
-  }
-  return {
-    litHuff: buildHuffman(lengths.subarray(0, hlit), hlit),
-    distHuff: buildHuffman(lengths.subarray(hlit, total), hdist)
-  };
-}
-function inflateRawAt(buf, offset, maxOutputBytes = MAX_GIT_RAW_OBJECT_BYTES) {
-  if (offset < 0 || offset > buf.length) {
-    throw new Error("inflate: offset out of range");
-  }
-  if (maxOutputBytes < 0 || !Number.isFinite(maxOutputBytes) && maxOutputBytes !== Number.POSITIVE_INFINITY) {
-    throw new Error("inflate: invalid output limit");
-  }
-  const reader = new BitReader(buf, offset);
-  const out = new OutBuffer(Math.min(64 * 1024, Math.max(64, (buf.length - offset) * 3)), maxOutputBytes);
+function inflateRaw(buf, offset, out) {
+  const limit = buf.length;
+  const size = out.length;
+  let at = 0;
+  let pos = offset;
+  let hold = 0;
+  let bits = 0;
   let final = 0;
-  do {
-    final = reader.bits(1);
-    const type = reader.bits(2);
+  while (final === 0) {
+    while (bits < 3) {
+      hold |= buf[pos++] << bits;
+      bits += 8;
+    }
+    final = hold & 1;
+    const type = hold >>> 1 & 3;
+    hold >>>= 3;
+    bits -= 3;
     if (type === 0) {
-      reader.alignToByte();
-      const len = reader.readByteRaw() | reader.readByteRaw() << 8;
-      const nlen = reader.readByteRaw() | reader.readByteRaw() << 8;
-      if ((len ^ 65535) !== nlen) {
+      pos -= bits >> 3;
+      hold = 0;
+      bits = 0;
+      if (pos + 4 > limit)
+        throw new Error("inflate: unexpected end of input");
+      const length = buf[pos] | buf[pos + 1] << 8;
+      if ((length ^ 65535) !== (buf[pos + 2] | buf[pos + 3] << 8)) {
         throw new Error("inflate: stored block length check failed");
       }
-      for (let i = 0;i < len; i++)
-        out.push(reader.readByteRaw());
-    } else if (type === 1) {
-      inflateBlockData(reader, out, FIXED_LIT, FIXED_DIST);
-    } else if (type === 2) {
-      const { litHuff, distHuff } = inflateDynamicTables(reader);
-      inflateBlockData(reader, out, litHuff, distHuff);
-    } else {
+      pos += 4;
+      if (pos + length > limit)
+        throw new Error("inflate: unexpected end of input");
+      if (at + length > size)
+        throw new OutputLimitError(size);
+      out.set(buf.subarray(pos, pos + length), at);
+      at += length;
+      pos += length;
+      continue;
+    }
+    let literals = fixedLiterals;
+    let distances = fixedDistances;
+    if (type === 2) {
+      while (bits < 14) {
+        hold |= buf[pos++] << bits;
+        bits += 8;
+      }
+      const literalCount = (hold & 31) + 257;
+      const distanceCount = (hold >>> 5 & 31) + 1;
+      const lengthCount = (hold >>> 10 & 15) + 4;
+      hold >>>= 14;
+      bits -= 14;
+      if (literalCount > 286 || distanceCount > 30) {
+        throw new Error("inflate: dynamic block header out of range");
+      }
+      const lengths = lengthBuffer;
+      lengths.fill(0, 0, 19);
+      for (let i = 0;i < lengthCount; i++) {
+        while (bits < 3) {
+          hold |= buf[pos++] << bits;
+          bits += 8;
+        }
+        lengths[CLEN_ORDER[i]] = hold & 7;
+        hold >>>= 3;
+        bits -= 3;
+      }
+      codeLengths.fill(lengths, 0, 19, LENGTH_ENTRIES, false);
+      const total = literalCount + distanceCount;
+      for (let i = 0;i < total; ) {
+        while (bits < 14) {
+          hold |= buf[pos++] << bits;
+          bits += 8;
+        }
+        const entry = codeLengths.entries[hold & codeLengths.mask];
+        hold >>>= entry & 15;
+        bits -= entry & 15;
+        const symbol = entry >>> 16;
+        if (symbol < 16) {
+          lengths[i++] = symbol;
+          continue;
+        }
+        let repeat;
+        let value = 0;
+        if (symbol === 16) {
+          if (i === 0)
+            throw new Error("inflate: repeat with no previous length");
+          value = lengths[i - 1];
+          repeat = 3 + (hold & 3);
+          hold >>>= 2;
+          bits -= 2;
+        } else if (symbol === 17) {
+          repeat = 3 + (hold & 7);
+          hold >>>= 3;
+          bits -= 3;
+        } else {
+          repeat = 11 + (hold & 127);
+          hold >>>= 7;
+          bits -= 7;
+        }
+        if (i + repeat > total)
+          throw new Error("inflate: too many code lengths");
+        while (repeat-- > 0)
+          lengths[i++] = value;
+      }
+      if (lengths[256] === 0)
+        throw new Error("inflate: block without an end code");
+      literals = dynamicLiterals;
+      distances = dynamicDistances;
+      literals.fill(lengths, 0, literalCount, LITERAL_ENTRIES, true);
+      distances.fill(lengths, literalCount, distanceCount, DISTANCE_ENTRIES, true);
+    } else if (type !== 1) {
       throw new Error("inflate: reserved block type 3");
     }
-  } while (final === 0);
-  return {
-    output: out.toUint8Array(),
-    bytesConsumed: reader.bytesConsumed(offset)
-  };
+    const literalTable = literals.entries;
+    const literalMask = literals.mask;
+    const distanceTable = distances.entries;
+    const distanceMask = distances.mask;
+    for (;; ) {
+      if (bits < 16) {
+        hold |= (buf[pos] | buf[pos + 1] << 8) << bits;
+        pos += 2;
+        bits += 16;
+        if (pos > limit + 8)
+          throw new Error("inflate: unexpected end of input");
+      }
+      let entry = literalTable[hold & literalMask];
+      if ((entry & 15) === 0) {
+        entry = literalTable[(entry >>> 16) + (hold >>> TABLE_BITS & (1 << (entry >>> 4 & 15)) - 1)];
+      }
+      hold >>>= entry & 15;
+      bits -= entry & 15;
+      if ((entry & KIND) === LITERAL) {
+        if (at === size)
+          throw new OutputLimitError(size);
+        out[at++] = entry >>> 16;
+        continue;
+      }
+      if ((entry & KIND) !== VALUE) {
+        if ((entry & KIND) === END)
+          break;
+        throw new Error("inflate: invalid length code");
+      }
+      if (bits < 16) {
+        hold |= (buf[pos] | buf[pos + 1] << 8) << bits;
+        pos += 2;
+        bits += 16;
+      }
+      let extra = entry >>> 4 & 15;
+      const length = (entry >>> 16) + (hold & (1 << extra) - 1);
+      hold >>>= extra;
+      bits -= extra;
+      if (bits < 16) {
+        hold |= (buf[pos] | buf[pos + 1] << 8) << bits;
+        pos += 2;
+        bits += 16;
+      }
+      entry = distanceTable[hold & distanceMask];
+      if ((entry & 15) === 0) {
+        entry = distanceTable[(entry >>> 16) + (hold >>> TABLE_BITS & (1 << (entry >>> 4 & 15)) - 1)];
+      }
+      if ((entry & KIND) !== VALUE)
+        throw new Error("inflate: invalid distance code");
+      hold >>>= entry & 15;
+      bits -= entry & 15;
+      if (bits < 16) {
+        hold |= (buf[pos] | buf[pos + 1] << 8) << bits;
+        pos += 2;
+        bits += 16;
+      }
+      extra = entry >>> 4 & 15;
+      const distance = (entry >>> 16) + (hold & (1 << extra) - 1);
+      hold >>>= extra;
+      bits -= extra;
+      if (distance > at) {
+        throw new Error("inflate: invalid back-reference distance");
+      }
+      const end = at + length;
+      if (end > size)
+        throw new OutputLimitError(size);
+      let from = at - distance;
+      if (length >= LONG_COPY && distance >= length) {
+        out.copyWithin(at, from, from + length);
+        at = end;
+      } else if (length >= LONG_COPY && distance === 1) {
+        out.fill(out[from], at, end);
+        at = end;
+      } else {
+        while (at < end)
+          out[at++] = out[from++];
+      }
+    }
+  }
+  pos -= bits >> 3;
+  if (pos > limit)
+    throw new Error("inflate: unexpected end of input");
+  return { length: at, bytesConsumed: pos - offset };
 }
-function adler32(data) {
+function adler32(data, length) {
   let a = 1;
   let b = 0;
-  for (let offset = 0;offset < data.length; ) {
-    const end = Math.min(offset + 5552, data.length);
+  for (let offset = 0;offset < length; ) {
+    const end = Math.min(offset + 3800, length);
     while (offset < end) {
-      a += data[offset++];
-      b += a;
+      a = a + data[offset++] | 0;
+      b = b + a | 0;
     }
     a %= 65521;
     b %= 65521;
   }
   return (b << 16 | a) >>> 0;
 }
-function inflateZlibAt(buf, offset, maxOutputBytes = MAX_GIT_RAW_OBJECT_BYTES) {
+function inflateZlibInto(buf, offset, out) {
   if (offset < 0 || offset + 2 > buf.length) {
     throw new Error("inflate: zlib header out of range");
   }
@@ -558,21 +637,33 @@ function inflateZlibAt(buf, offset, maxOutputBytes = MAX_GIT_RAW_OBJECT_BYTES) {
   if (flg & 32) {
     throw new Error("inflate: zlib preset dictionaries are not supported");
   }
-  const raw = inflateRawAt(buf, offset + 2, maxOutputBytes);
-  const trailer = offset + 2 + raw.bytesConsumed;
+  const { length, bytesConsumed } = inflateRaw(buf, offset + 2, out);
+  const trailer = offset + 2 + bytesConsumed;
   if (trailer + 4 > buf.length) {
     throw new Error("inflate: truncated zlib adler32 trailer");
   }
-  const expected = (buf[trailer] << 24 | buf[trailer + 1] << 16 | buf[trailer + 2] << 8 | buf[trailer + 3]) >>> 0;
-  if (adler32(raw.output) !== expected) {
+  const checksum = (buf[trailer] << 24 | buf[trailer + 1] << 16 | buf[trailer + 2] << 8 | buf[trailer + 3]) >>> 0;
+  if (adler32(out, length) !== checksum) {
     throw new Error("inflate: zlib adler32 mismatch");
   }
-  return { output: raw.output, bytesConsumed: trailer + 4 - offset };
+  return { length, bytesConsumed: trailer + 4 - offset };
+}
+function inflateZlibAt(buf, offset, maxOutputBytes = MAX_GIT_RAW_OBJECT_BYTES) {
+  const out = new Uint8Array(maxOutputBytes);
+  const { length, bytesConsumed } = inflateZlibInto(buf, offset, out);
+  return {
+    output: length === out.length ? out : out.slice(0, length),
+    bytesConsumed
+  };
 }
 
 // src/git/sha1.ts
+var HEX = Array.from({ length: 256 }, (_, byte) => byte.toString(16).padStart(2, "0"));
 function bytesToHex(bytes) {
-  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+  let hex = "";
+  for (let i = 0;i < bytes.length; i++)
+    hex += HEX[bytes[i]];
+  return hex;
 }
 function hexToBytes(hex) {
   const bytes = new Uint8Array(hex.length / 2);
@@ -608,94 +699,138 @@ function concatBytes(...arrays) {
   }
   return result;
 }
+var INITIAL_STATE = Int32Array.of(1732584193, 4023233417, 2562383102, 271733878, 3285377520);
+var words = new Int32Array(80);
+function addBlocks(state, data, start, end) {
+  const w = words;
+  let h0 = state[0];
+  let h1 = state[1];
+  let h2 = state[2];
+  let h3 = state[3];
+  let h4 = state[4];
+  for (let block = start;block < end; block += 64) {
+    for (let i = 0, p = block;i < 16; i++, p += 4) {
+      w[i] = data[p] << 24 | data[p + 1] << 16 | data[p + 2] << 8 | data[p + 3];
+    }
+    for (let i = 16;i < 80; i++) {
+      const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+      w[i] = x << 1 | x >>> 31;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    for (let i = 0;i < 20; i += 5) {
+      e = (a << 5 | a >>> 27) + (d ^ b & (c ^ d)) + e + w[i] + 1518500249 | 0;
+      b = b << 30 | b >>> 2;
+      d = (e << 5 | e >>> 27) + (c ^ a & (b ^ c)) + d + w[i + 1] + 1518500249 | 0;
+      a = a << 30 | a >>> 2;
+      c = (d << 5 | d >>> 27) + (b ^ e & (a ^ b)) + c + w[i + 2] + 1518500249 | 0;
+      e = e << 30 | e >>> 2;
+      b = (c << 5 | c >>> 27) + (a ^ d & (e ^ a)) + b + w[i + 3] + 1518500249 | 0;
+      d = d << 30 | d >>> 2;
+      a = (b << 5 | b >>> 27) + (e ^ c & (d ^ e)) + a + w[i + 4] + 1518500249 | 0;
+      c = c << 30 | c >>> 2;
+    }
+    for (let i = 20;i < 40; i += 5) {
+      e = (a << 5 | a >>> 27) + (b ^ c ^ d) + e + w[i] + 1859775393 | 0;
+      b = b << 30 | b >>> 2;
+      d = (e << 5 | e >>> 27) + (a ^ b ^ c) + d + w[i + 1] + 1859775393 | 0;
+      a = a << 30 | a >>> 2;
+      c = (d << 5 | d >>> 27) + (e ^ a ^ b) + c + w[i + 2] + 1859775393 | 0;
+      e = e << 30 | e >>> 2;
+      b = (c << 5 | c >>> 27) + (d ^ e ^ a) + b + w[i + 3] + 1859775393 | 0;
+      d = d << 30 | d >>> 2;
+      a = (b << 5 | b >>> 27) + (c ^ d ^ e) + a + w[i + 4] + 1859775393 | 0;
+      c = c << 30 | c >>> 2;
+    }
+    for (let i = 40;i < 60; i += 5) {
+      e = (a << 5 | a >>> 27) + (b & c | d & (b | c)) + e + w[i] - 1894007588 | 0;
+      b = b << 30 | b >>> 2;
+      d = (e << 5 | e >>> 27) + (a & b | c & (a | b)) + d + w[i + 1] - 1894007588 | 0;
+      a = a << 30 | a >>> 2;
+      c = (d << 5 | d >>> 27) + (e & a | b & (e | a)) + c + w[i + 2] - 1894007588 | 0;
+      e = e << 30 | e >>> 2;
+      b = (c << 5 | c >>> 27) + (d & e | a & (d | e)) + b + w[i + 3] - 1894007588 | 0;
+      d = d << 30 | d >>> 2;
+      a = (b << 5 | b >>> 27) + (c & d | e & (c | d)) + a + w[i + 4] - 1894007588 | 0;
+      c = c << 30 | c >>> 2;
+    }
+    for (let i = 60;i < 80; i += 5) {
+      e = (a << 5 | a >>> 27) + (b ^ c ^ d) + e + w[i] - 899497514 | 0;
+      b = b << 30 | b >>> 2;
+      d = (e << 5 | e >>> 27) + (a ^ b ^ c) + d + w[i + 1] - 899497514 | 0;
+      a = a << 30 | a >>> 2;
+      c = (d << 5 | d >>> 27) + (e ^ a ^ b) + c + w[i + 2] - 899497514 | 0;
+      e = e << 30 | e >>> 2;
+      b = (c << 5 | c >>> 27) + (d ^ e ^ a) + b + w[i + 3] - 899497514 | 0;
+      d = d << 30 | d >>> 2;
+      a = (b << 5 | b >>> 27) + (c ^ d ^ e) + a + w[i + 4] - 899497514 | 0;
+      c = c << 30 | c >>> 2;
+    }
+    h0 = h0 + a | 0;
+    h1 = h1 + b | 0;
+    h2 = h2 + c | 0;
+    h3 = h3 + d | 0;
+    h4 = h4 + e | 0;
+  }
+  state[0] = h0;
+  state[1] = h1;
+  state[2] = h2;
+  state[3] = h3;
+  state[4] = h4;
+}
 
 class Sha1 {
-  #state = new Uint32Array([
-    1732584193,
-    4023233417,
-    2562383102,
-    271733878,
-    3285377520
-  ]);
-  #words = new Int32Array(80);
-  #tail = new Uint8Array(64);
+  #state = INITIAL_STATE.slice();
+  #tail = new Uint8Array(128);
   #tailLength = 0;
   #length = 0;
+  reset() {
+    this.#state.set(INITIAL_STATE);
+    this.#tailLength = 0;
+    this.#length = 0;
+    return this;
+  }
   update(data) {
     this.#length += data.length;
     let offset = 0;
     if (this.#tailLength > 0) {
       offset = Math.min(64 - this.#tailLength, data.length);
-      this.#tail.set(data.subarray(0, offset), this.#tailLength);
-      this.#tailLength += offset;
+      this.#keep(data, 0, offset);
       if (this.#tailLength < 64)
         return this;
-      this.#blocks(this.#tail, 0, 64);
+      addBlocks(this.#state, this.#tail, 0, 64);
       this.#tailLength = 0;
     }
     const end = offset + (data.length - offset & ~63);
-    this.#blocks(data, offset, end);
-    if (end < data.length) {
-      this.#tail.set(data.subarray(end));
-      this.#tailLength = data.length - end;
-    }
+    addBlocks(this.#state, data, offset, end);
+    this.#keep(data, end, data.length);
     return this;
   }
   digest() {
-    const length = this.#length;
-    const padding = new Uint8Array((this.#tailLength < 56 ? 64 : 128) - this.#tailLength);
-    padding[0] = 128;
-    const view = new DataView(padding.buffer);
-    view.setUint32(padding.length - 8, Math.floor(length / 2 ** 29));
-    view.setUint32(padding.length - 4, length * 8 % 2 ** 32);
-    this.update(padding);
-    const result = new Uint8Array(20);
-    const out = new DataView(result.buffer);
-    for (let i = 0;i < 5; i++)
-      out.setUint32(i * 4, this.#state[i]);
-    return result;
-  }
-  #blocks(data, start, end) {
-    const w = this.#words;
-    const state = this.#state;
-    let h0 = state[0] | 0;
-    let h1 = state[1] | 0;
-    let h2 = state[2] | 0;
-    let h3 = state[3] | 0;
-    let h4 = state[4] | 0;
-    for (let block = start;block < end; block += 64) {
-      for (let i = 0, p = block;i < 16; i++, p += 4) {
-        w[i] = data[p] << 24 | data[p + 1] << 16 | data[p + 2] << 8 | data[p + 3];
-      }
-      for (let i = 16;i < 80; i++) {
-        const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
-        w[i] = x << 1 | x >>> 31;
-      }
-      let a = h0;
-      let b = h1;
-      let c = h2;
-      let d = h3;
-      let e = h4;
-      for (let i = 0;i < 80; i++) {
-        const mix = i < 20 ? (d ^ b & (c ^ d)) + 1518500249 : i < 40 ? (b ^ c ^ d) + 1859775393 : i < 60 ? (b & c | d & (b | c)) + 2400959708 : (b ^ c ^ d) + 3395469782;
-        const next = (a << 5 | a >>> 27) + mix + e + w[i] | 0;
-        e = d;
-        d = c;
-        c = b << 30 | b >>> 2;
-        b = a;
-        a = next;
-      }
-      h0 = h0 + a | 0;
-      h1 = h1 + b | 0;
-      h2 = h2 + c | 0;
-      h3 = h3 + d | 0;
-      h4 = h4 + e | 0;
+    const tail = this.#tail;
+    const end = this.#tailLength < 56 ? 64 : 128;
+    tail.fill(0, this.#tailLength, end);
+    tail[this.#tailLength] = 128;
+    for (let i = 1, bits = this.#length * 8;bits > 0; i++) {
+      tail[end - i] = bits % 256;
+      bits = Math.floor(bits / 256);
     }
-    state[0] = h0;
-    state[1] = h1;
-    state[2] = h2;
-    state[3] = h3;
-    state[4] = h4;
+    addBlocks(this.#state, tail, 0, end);
+    const hash = new Uint8Array(20);
+    for (let i = 0;i < 20; i++) {
+      hash[i] = this.#state[i >> 2] >>> 24 - (i & 3) * 8;
+    }
+    return hash;
+  }
+  #keep(data, from, to) {
+    const tail = this.#tail;
+    let length = this.#tailLength;
+    while (from < to)
+      tail[length++] = data[from++];
+    this.#tailLength = length;
   }
 }
 
@@ -854,22 +989,43 @@ async function hashObject(type, content) {
   return sha1(full);
 }
 var LARGE_OBJECT_BYTES = 4 * 1024 * 1024;
-var SMALL_OBJECT_BYTES = 4 * 1024;
+var SMALL_OBJECT_BYTES = 1024;
+var OBJECT_HEADER_ROOM = 32;
+function putObjectHeader(target, end, type, size) {
+  target[--end] = 0;
+  do {
+    target[--end] = 48 + size % 10;
+    size = Math.floor(size / 10);
+  } while (size > 0);
+  target[--end] = 32;
+  for (let i = type.length - 1;i >= 0; i--)
+    target[--end] = type.charCodeAt(i);
+  return end;
+}
 
 class ObjectHasher {
   #buffer = new Uint8Array(64 * 1024);
-  async id(type, content) {
-    const header = TEXT_ENCODER2.encode(`${type} ${content.length}\x00`);
-    if (content.length <= SMALL_OBJECT_BYTES || content.length > LARGE_OBJECT_BYTES) {
-      return new Sha1().update(header).update(content).digest();
+  #header = new Uint8Array(OBJECT_HEADER_ROOM);
+  #sha1 = new Sha1;
+  id(type, content, hasRoom = false) {
+    const size = content.length;
+    if (size <= SMALL_OBJECT_BYTES || !hasRoom && size > LARGE_OBJECT_BYTES) {
+      const header = this.#header;
+      const start = putObjectHeader(header, header.length, type, size);
+      return this.#sha1.reset().update(header.subarray(start)).update(content).digest();
     }
-    const length = header.length + content.length;
-    if (length > this.#buffer.length)
-      this.#buffer = new Uint8Array(length * 2);
-    this.#buffer.set(header);
-    this.#buffer.set(content, header.length);
-    const hash = await crypto.subtle.digest("SHA-1", this.#buffer.subarray(0, length));
-    return new Uint8Array(hash);
+    const length = OBJECT_HEADER_ROOM + size;
+    let object;
+    if (hasRoom) {
+      object = new Uint8Array(content.buffer, content.byteOffset - OBJECT_HEADER_ROOM, length);
+    } else {
+      if (length > this.#buffer.length)
+        this.#buffer = new Uint8Array(length * 2);
+      object = this.#buffer;
+      object.set(content, OBJECT_HEADER_ROOM);
+    }
+    const start = putObjectHeader(object, OBJECT_HEADER_ROOM, type, size);
+    return crypto.subtle.digest("SHA-1", object.subarray(start, length)).then((hash) => new Uint8Array(hash));
   }
 }
 function decodeObjectHeader(raw) {
@@ -968,26 +1124,33 @@ function scanCanonicalTree(content, visit) {
   let previousStart = 0;
   let previousEnd = 0;
   let previousDirectory = false;
+  const files = [];
   let offset = 0;
   while (offset < content.length) {
     let mode = 0;
     while (content[offset] !== 32) {
       const digit = content[offset++] - 48;
-      if (!(digit >= 0 && digit <= 7) || mode === 0 && digit === 0)
+      if (!(digit >= 0 && digit <= 7))
         return false;
       mode = mode * 8 + digit;
       if (mode > 57344)
         return false;
     }
     const directory = mode === 16384;
-    if (!directory && mode !== 33188 && mode !== 33261 && mode !== 40960 && mode !== 57344)
+    if (!directory && mode >> 9 !== 64 && mode !== 40960 && mode !== 57344)
       return false;
     const start = offset + 1;
     let end = start;
+    let unusual = false;
     for (;content[end] !== 0; end++) {
       const byte = content[end];
-      if (byte === undefined || byte === 47 || byte === 92 || byte === 126 || byte >= 128)
+      if (byte === undefined || byte === 47)
         return false;
+      if (byte === 92 || byte === 126 && content[end + 1] === 49 || byte === 226 || byte === 239)
+        unusual = true;
+    }
+    if (unusual && nameProblem(NAME_DECODER.decode(content.subarray(start, end)))) {
+      return false;
     }
     const length = end - start;
     if (length === 0 || end + 21 > content.length)
@@ -1003,10 +1166,15 @@ function scanCanonicalTree(content, visit) {
       let i = 0;
       while (i < length && i < previousLength && content[start + i] === content[previousStart + i])
         i += 1;
-      if (i === length)
-        return false;
       const before = i < previousLength ? content[previousStart + i] : previousDirectory ? 47 : 0;
-      if (before >= content[start + i])
+      const here = i < length ? content[start + i] : directory ? 47 : 0;
+      if (before >= here)
+        return false;
+      while (files.length > 0 && files[files.length - 1] > i)
+        files.pop();
+      if (i === previousLength && !previousDirectory)
+        files.push(i);
+      if (i === length && files[files.length - 1] === length)
         return false;
     }
     previousStart = start;
@@ -1239,6 +1407,13 @@ class PackIndex {
       id += this.#ids[i].toString(16).padStart(8, "0");
     }
     return id;
+  }
+  idBytes(ordinal) {
+    const bytes = new Uint8Array(20);
+    for (let i = 0;i < 20; i++) {
+      bytes[i] = this.#ids[ordinal * 5 + (i >> 2)] >>> 24 - (i & 3) * 8;
+    }
+    return bytes;
   }
   isStored(ordinal) {
     return this.#packNumbers[ordinal] < MAX_PACKS;
@@ -1616,6 +1791,60 @@ class PackIndex {
   }
 }
 
+// src/git/object-arena.ts
+var LARGE_BYTES = PACK_READER_CACHE_BYTES / 4;
+
+class ObjectArena {
+  #memory = new Uint8Array(PACK_READER_CACHE_BYTES);
+  #blocks = [];
+  #head = 0;
+  #next = 0;
+  #contents = new Map;
+  #large = new ByteCache(PACK_READER_CACHE_BYTES);
+  get(entry) {
+    return this.#contents.get(entry) ?? this.#large.get(entry);
+  }
+  reserve(entry, size, keep) {
+    if (size > LARGE_BYTES) {
+      const content = new Uint8Array(OBJECT_HEADER_ROOM + size).subarray(OBJECT_HEADER_ROOM);
+      this.#large.set(entry, content, size);
+      return { content, kept: keep };
+    }
+    const length = OBJECT_HEADER_ROOM + size;
+    let start = this.#next;
+    if (start + length > this.#memory.length) {
+      while (this.#oldest && this.#oldest.start >= start)
+        this.#drop();
+      start = 0;
+    }
+    const end = start + length;
+    while (this.#oldest && this.#oldest.start >= start && this.#oldest.start < end)
+      this.#drop();
+    this.#next = end;
+    let kept = keep;
+    if (keep && keep.buffer === this.#memory.buffer && keep.byteOffset < end && keep.byteOffset + keep.length > start)
+      kept = keep.slice();
+    const content = this.#memory.subarray(start + OBJECT_HEADER_ROOM, end);
+    this.#blocks.push({ entry, start, end });
+    this.#contents.set(entry, content);
+    return { content, kept };
+  }
+  get #oldest() {
+    return this.#blocks[this.#head];
+  }
+  #drop() {
+    const { entry, start } = this.#blocks[this.#head++];
+    const content = this.#contents.get(entry);
+    if (content?.byteOffset === start + OBJECT_HEADER_ROOM) {
+      this.#contents.delete(entry);
+    }
+    if (this.#head > 4096 && this.#head * 2 > this.#blocks.length) {
+      this.#blocks = this.#blocks.slice(this.#head);
+      this.#head = 0;
+    }
+  }
+}
+
 // src/git/pack-reader.ts
 var OBJ_COMMIT = 1;
 var OBJ_TREE = 2;
@@ -1629,6 +1858,7 @@ var BASE_TYPE_BY_NUMBER = {
   [OBJ_BLOB]: "blob",
   [OBJ_TAG]: "tag"
 };
+var PACK_HEADER_BYTES = 12;
 var TEXT_DECODER3 = new TextDecoder;
 function readObjectHeader(pack, offset) {
   if (offset >= pack.length) {
@@ -1687,18 +1917,19 @@ function readDeltaSize(delta, offset) {
   } while (byte & 128);
   return { value, next: offset };
 }
-function applyDelta(base, delta, maxTargetBytes = MAX_GIT_OBJECT_BYTES) {
-  const srcRead = readDeltaSize(delta, 0);
-  if (srcRead.value !== base.length) {
+function readDeltaHeader(delta, baseSize, maxTargetBytes) {
+  const source = readDeltaSize(delta, 0);
+  if (source.value !== baseSize) {
     throw new Error("delta: source size mismatch");
   }
-  const tgtRead = readDeltaSize(delta, srcRead.next);
-  const targetSize = tgtRead.value;
-  if (targetSize > maxTargetBytes) {
+  const target = readDeltaSize(delta, source.next);
+  if (target.value > maxTargetBytes) {
     throw new GitResourceLimitError(`delta: target exceeds the ${maxTargetBytes}-byte limit`);
   }
-  const out = new Uint8Array(targetSize);
-  let p = tgtRead.next;
+  return { targetSize: target.value, start: target.next };
+}
+function runDelta(base, delta, p, out) {
+  const targetSize = out.length;
   let outPos = 0;
   while (p < delta.length) {
     const op = delta[p++];
@@ -1738,14 +1969,14 @@ function applyDelta(base, delta, maxTargetBytes = MAX_GIT_OBJECT_BYTES) {
         }
       }
     } else if (op !== 0) {
-      if (p + op > delta.length)
+      const end = p + op;
+      if (end > delta.length)
         throw new Error("delta: truncated insert op");
       if (outPos + op > targetSize) {
         throw new Error("delta: insert overflows target");
       }
-      out.set(delta.subarray(p, p + op), outPos);
-      p += op;
-      outPos += op;
+      while (p < end)
+        out[outPos++] = delta[p++];
     } else {
       throw new Error("delta: opcode 0x00 is reserved");
     }
@@ -1753,6 +1984,11 @@ function applyDelta(base, delta, maxTargetBytes = MAX_GIT_OBJECT_BYTES) {
   if (outPos !== targetSize) {
     throw new Error("delta: reconstructed size mismatch");
   }
+}
+function applyDelta(base, delta, maxTargetBytes = MAX_GIT_OBJECT_BYTES) {
+  const { targetSize, start } = readDeltaHeader(delta, base.length, maxTargetBytes);
+  const out = new Uint8Array(targetSize);
+  runDelta(base, delta, start, out);
   return out;
 }
 function validateHeader(pack) {
@@ -1781,18 +2017,21 @@ class PackReader {
   #ids;
   #hasher = new ObjectHasher;
   #externalBases = new Map;
-  #cache = new ByteCache(PACK_READER_CACHE_BYTES);
+  #contents = new ObjectArena;
+  #deltas = new ByteCache(PACK_READER_CACHE_BYTES / 2);
+  #scratch = new Uint8Array(64 * 1024);
   #externalContents = new ByteCache(PACK_READER_CACHE_BYTES / 2);
-  #restoredBytes = 0;
+  #cost = PUSH_COST.request;
   #readExternalBase = async () => null;
   constructor(pack) {
     if (pack.byteLength > MAX_PACK_BYTES) {
-      throw new GitResourceLimitError(`pack: input exceeds the ${MAX_PACK_BYTES}-byte limit`);
+      throw new PushTooLargeError(`this push is larger than ${MAX_PACK_BYTES / 1024 / 1024} MiB`);
     }
     this.count = validateHeader(pack);
     if (this.count > MAX_PACK_OBJECTS) {
-      throw new GitResourceLimitError(`pack: object count exceeds the ${MAX_PACK_OBJECTS}-entry limit`);
+      throw new PushTooLargeError(`pack: object count exceeds the ${MAX_PACK_OBJECTS}-entry limit`);
     }
+    this.#spend(this.count * PUSH_COST.object + pack.byteLength * PUSH_COST.packByte);
     this.#pack = pack;
     this.#types = new Uint8Array(this.count);
     this.#sizes = new Uint32Array(this.count);
@@ -1811,32 +2050,30 @@ class PackReader {
   async content(entry) {
     const deltas = [];
     let current = entry;
-    let content;
-    for (;; ) {
-      const cached = this.#cache.get(current);
-      if (cached) {
-        content = cached;
-        break;
-      }
+    let content = this.#contents.get(current);
+    while (!content) {
       const type = this.#types[current];
       if (type !== OBJ_OFS_DELTA && type !== OBJ_REF_DELTA) {
-        content = this.#payload(current);
+        const size = this.#sizes[current];
+        ({ content } = this.#contents.reserve(current, size));
+        this.#spend(size * PUSH_COST.wholeByte);
+        inflateZlibInto(this.#pack, this.#starts[current], content);
         break;
       }
       deltas.push(current);
       const base = this.#baseEntries[current];
       if (base >= 0) {
         current = base;
+        content = this.#contents.get(current);
         continue;
       }
       const id = this.#externalBases.get(current);
       content = (await this.#requireExternal(id)).content;
-      break;
     }
     while (deltas.length > 0) {
-      content = this.#applyEntry(deltas.pop(), content);
+      const delta = deltas.pop();
+      content = this.#restore(delta, content, this.#instructions(delta));
     }
-    this.#cache.set(entry, content, content.byteLength);
     return content;
   }
   async read(visit, options = {}) {
@@ -1846,32 +2083,36 @@ class PackReader {
     const firstDelta = new Int32Array(this.count).fill(-1);
     const nextDelta = new Int32Array(this.count).fill(-1);
     const waiting = new Map;
-    const entryByOffset = new Map;
     const settle = async (entry, type, content, base) => {
       assertObjectSize(type, content.byteLength);
       typeOf[entry] = type;
-      const id = await this.#hasher.id(type, content);
+      if (type === "tree")
+        this.#spend(content.byteLength * PUSH_COST.treeByte);
+      const hash = this.#hasher.id(type, content, true);
+      const id = hash instanceof Uint8Array ? hash : await hash;
       this.#ids.set(id, entry * 20);
-      this.#cache.set(entry, content, content.byteLength);
-      await visit({ entry, type, content, id, base });
+      const visited = visit({ entry, type, content, id, base });
+      if (visited)
+        await visited;
     };
-    let cursor = 12;
+    const setDepth = (entry, depth) => {
+      if (depth > MAX_DELTA_DEPTH) {
+        throw new GitResourceLimitError(`pack: delta chain exceeds the ${MAX_DELTA_DEPTH}-object depth limit`);
+      }
+      this.#depths[entry] = depth;
+    };
+    let cursor = PACK_HEADER_BYTES;
     for (let entry = 0;entry < this.count; entry++) {
       const start = cursor;
       const header = readObjectHeader(this.#pack, cursor);
       const { typeNum, size } = header;
       cursor = header.next;
-      assertObjectSize(BASE_TYPE_BY_NUMBER[typeNum], size);
+      const type = BASE_TYPE_BY_NUMBER[typeNum];
+      assertObjectSize(type, size);
       if (typeNum === OBJ_OFS_DELTA) {
         const distance = readOffsetVarint(this.#pack, cursor);
         cursor = distance.next;
-        const base = entryByOffset.get(start - distance.value);
-        if (base === undefined) {
-          throw new Error("pack: ofs-delta base offset not found");
-        }
-        this.#baseEntries[entry] = base;
-        nextDelta[entry] = firstDelta[base];
-        firstDelta[base] = entry;
+        this.#baseEntries[entry] = this.#entryAt(start - distance.value, entry);
       } else if (typeNum === OBJ_REF_DELTA) {
         if (cursor + 20 > this.#pack.length) {
           throw new Error("pack: truncated ref-delta base id");
@@ -1883,28 +2124,40 @@ class PackReader {
           others.push(entry);
         else
           waiting.set(id, [entry]);
-      } else if (BASE_TYPE_BY_NUMBER[typeNum] === undefined) {
+      } else if (type === undefined) {
         throw new Error(`pack: unknown object type ${typeNum}`);
       }
       this.#types[entry] = typeNum;
       this.#sizes[entry] = size;
       this.#starts[entry] = cursor;
-      entryByOffset.set(start, entry);
-      const { output, bytesConsumed } = inflateZlibAt(this.#pack, cursor, size);
-      if (output.length !== size) {
-        throw new Error(`pack: inflated size ${output.length} != header size ${size}`);
+      const output = type ? this.#contents.reserve(entry, size).content : this.#scratchOf(size);
+      const { length, bytesConsumed } = inflateZlibInto(this.#pack, cursor, output);
+      if (length !== size) {
+        throw new Error(`pack: inflated size ${length} != header size ${size}`);
       }
-      this.#spend(size);
+      this.#spend(size * (type ? PUSH_COST.wholeByte : PUSH_COST.deltaByte));
       cursor += bytesConsumed;
       this.#ends[entry] = cursor;
       if (bytesConsumed > MAX_GIT_COMPRESSED_OBJECT_BYTES) {
         throw new GitResourceLimitError(`pack: stored object exceeds the ${MAX_GIT_COMPRESSED_OBJECT_BYTES}-byte limit`);
       }
-      const type = BASE_TYPE_BY_NUMBER[typeNum];
-      if (type)
+      if (type) {
         await settle(entry, type, output, null);
-      else
-        this.#cache.set(-1 - entry, output, output.byteLength);
+        continue;
+      }
+      const base = this.#baseEntries[entry];
+      const baseType = base >= 0 ? typeOf[base] : undefined;
+      const content = baseType && this.#contents.get(base);
+      if (baseType && content) {
+        setDepth(entry, this.#depths[base] + 1);
+        await settle(entry, baseType, this.#restore(entry, content, output), { entry: base });
+        continue;
+      }
+      this.#deltas.set(entry, output.slice(), size);
+      if (base < 0)
+        continue;
+      nextDelta[entry] = firstDelta[base];
+      firstDelta[base] = entry;
     }
     if (cursor + 20 > this.#pack.length) {
       throw new Error("pack: truncated trailer");
@@ -1934,26 +2187,24 @@ class PackReader {
       while (ready.length > 0) {
         const entry = ready.pop();
         const baseEntry = this.#baseEntries[entry];
-        const depth = baseEntry >= 0 ? this.#depths[baseEntry] + 1 : 1;
-        if (depth > MAX_DELTA_DEPTH) {
-          throw new GitResourceLimitError(`pack: delta chain exceeds the ${MAX_DELTA_DEPTH}-object depth limit`);
-        }
-        this.#depths[entry] = depth;
+        setDepth(entry, baseEntry >= 0 ? this.#depths[baseEntry] + 1 : 1);
         if (baseEntry >= 0) {
-          const content = this.#applyEntry(entry, await this.content(baseEntry));
+          const base = await this.content(baseEntry);
+          const content = this.#restore(entry, base, this.#instructions(entry));
           const type = typeOf[baseEntry];
           await settle(entry, type, content, { entry: baseEntry });
         } else {
           const id = this.#externalBases.get(entry);
           const base = await this.#requireExternal(id);
-          const content = this.#applyEntry(entry, base.content);
+          const content = this.#restore(entry, base.content, this.#instructions(entry));
           await settle(entry, base.type, content, { id });
         }
         release(entry);
       }
     };
+    const isSettled = Uint8Array.from(typeOf, (type) => type ? 1 : 0);
     for (let entry = 0;entry < this.count; entry++) {
-      if (BASE_TYPE_BY_NUMBER[this.#types[entry]] === undefined)
+      if (isSettled[entry] === 0)
         continue;
       release(entry);
       await restoreReady();
@@ -1981,22 +2232,49 @@ class PackReader {
       throw new Error(`pack: ref-delta base ${id} could not be resolved`);
     }
   }
-  #spend(bytes) {
-    this.#restoredBytes += bytes;
-    if (this.#restoredBytes > MAX_PACK_RESTORED_BYTES) {
-      throw new GitResourceLimitError(`pack: restored objects exceed the ${MAX_PACK_RESTORED_BYTES}-byte limit`);
+  #entryAt(offset, limit) {
+    let low = 0;
+    let high = limit;
+    while (low < high) {
+      const middle = low + high >> 1;
+      const start = middle === 0 ? PACK_HEADER_BYTES : this.#ends[middle - 1];
+      if (start === offset)
+        return middle;
+      if (start < offset)
+        low = middle + 1;
+      else
+        high = middle;
+    }
+    throw new Error("pack: ofs-delta base offset not found");
+  }
+  #spend(cost) {
+    this.#cost += cost;
+    if (this.#cost > MAX_PUSH_COST) {
+      throw new PushTooLargeError("this push is too much work for one request");
     }
   }
-  #payload(entry) {
-    const size = this.#sizes[entry];
-    this.#spend(size);
-    return inflateZlibAt(this.#pack, this.#starts[entry], size).output;
+  #scratchOf(size) {
+    if (size > PACK_READER_CACHE_BYTES / 4)
+      return new Uint8Array(size);
+    if (size > this.#scratch.length)
+      this.#scratch = new Uint8Array(size * 2);
+    return this.#scratch.subarray(0, size);
   }
-  #applyEntry(entry, base) {
-    const delta = this.#cache.get(-1 - entry) ?? this.#payload(entry);
+  #instructions(entry) {
+    const known = this.#deltas.get(entry);
+    if (known)
+      return known;
+    const delta = this.#scratchOf(this.#sizes[entry]);
+    this.#spend(delta.length * PUSH_COST.deltaByte);
+    inflateZlibInto(this.#pack, this.#starts[entry], delta);
+    return delta;
+  }
+  #restore(entry, base, delta) {
     const room = MAX_PACK_WORKING_BYTES - this.#pack.byteLength - base.byteLength;
-    const content = applyDelta(base, delta, Math.max(0, Math.min(MAX_GIT_OBJECT_BYTES, room)));
-    this.#spend(content.byteLength);
+    const { targetSize, start } = readDeltaHeader(delta, base.length, Math.max(0, Math.min(MAX_GIT_OBJECT_BYTES, room)));
+    this.#spend(targetSize * PUSH_COST.restoredByte);
+    const { content, kept } = this.#contents.reserve(entry, targetSize, base);
+    runDelta(kept, delta, start, content);
     return content;
   }
   async#external(id) {
@@ -2004,8 +2282,11 @@ class PackReader {
     if (cached)
       return cached;
     const base = await this.#readExternalBase(id);
-    if (base)
-      this.#externalContents.set(id, base, base.content.byteLength);
+    if (base) {
+      const size = base.content.byteLength;
+      this.#spend(size * PUSH_COST.externalByte);
+      this.#externalContents.set(id, base, size);
+    }
     return base;
   }
   async#requireExternal(id) {
@@ -2430,9 +2711,9 @@ async function objectExists(bucket, sha) {
 }
 
 // src/git/pack.ts
-var PACK_HEADER_BYTES = 12;
+var PACK_HEADER_BYTES2 = 12;
 function packHeader(objectCount) {
-  const header = new Uint8Array(PACK_HEADER_BYTES);
+  const header = new Uint8Array(PACK_HEADER_BYTES2);
   header.set(new TextEncoder().encode("PACK"), 0);
   const view = new DataView(header.buffer);
   view.setUint32(4, 2, false);
@@ -2447,15 +2728,15 @@ async function encodePackEntry(type, content) {
   return concatBytes(encodePackObjectHeader(gitTypeToNumber(type), content.length), await deflate(content));
 }
 function packDeltaHeader(deltaBytes, baseId) {
-  return concatBytes(encodePackObjectHeader(PACK_OBJ.REF_DELTA, deltaBytes), hexToBytes(baseId));
+  return concatBytes(encodePackObjectHeader(PACK_OBJ.REF_DELTA, deltaBytes), baseId);
 }
 async function assemblePack(entries, objectCount) {
-  let length = PACK_HEADER_BYTES + 20;
+  let length = PACK_HEADER_BYTES2 + 20;
   for (const entry of entries)
     length += entry.byteLength;
   const pack = new Uint8Array(length);
   pack.set(packHeader(objectCount));
-  let offset = PACK_HEADER_BYTES;
+  let offset = PACK_HEADER_BYTES2;
   for (const entry of entries) {
     pack.set(entry, offset);
     offset += entry.byteLength;
@@ -2507,7 +2788,7 @@ class PackWriter {
     const name = `${Date.now().toString(36)}-${crypto.randomUUID()}`;
     const number = this.index.addPack({ name, bytes: pack.byteLength });
     this.added.add(number);
-    let offset = PACK_HEADER_BYTES;
+    let offset = PACK_HEADER_BYTES2;
     for (let i = 0;i < this.#ordinals.length; i += 2) {
       const length = this.#ordinals[i + 1];
       this.index.place(this.#ordinals[i], number, offset, length);
@@ -2997,7 +3278,7 @@ async function receiveObjects(store, index, pack) {
         }
         const { bytes, size } = reader.compressed(entry);
         const base = index.base(ordinal);
-        const header = base >= 0 ? packDeltaHeader(size, index.id(base)) : encodePackObjectHeader(index.typeNumber(ordinal), size);
+        const header = base >= 0 ? packDeltaHeader(size, index.idBytes(base)) : encodePackObjectHeader(index.typeNumber(ordinal), size);
         yield [ordinal, [header, bytes]];
       }
     }
@@ -3073,6 +3354,55 @@ async function moveLooseObjects(graph, reachable, writer) {
     if (entry)
       await writer.add(ordinal, [entry]);
   }
+}
+
+// src/git/older-half.ts
+var MAX_COMMIT_BYTES = 8 * 1024 * 1024;
+var TEXT_DECODER4 = new TextDecoder;
+async function findOlderHalf(pack, tips) {
+  const parents = await readFirstParents(pack);
+  let longest = [];
+  for (const tip of tips) {
+    const line = [];
+    for (let commit = tip;commit !== undefined && parents.has(commit); commit = parents.get(commit))
+      line.push(commit);
+    if (line.length > longest.length)
+      longest = line;
+  }
+  return longest.length < 2 ? null : { tip: longest[0], commit: longest[longest.length >> 1] };
+}
+async function readFirstParents(pack) {
+  const parents = new Map;
+  const hasher = new ObjectHasher;
+  const commits = new Map;
+  let total = 0;
+  try {
+    for (let offset = 12, entry = 0;total < MAX_COMMIT_BYTES && entry < MAX_PACK_OBJECTS; entry++) {
+      const start = offset;
+      const { typeNum, size, next } = readObjectHeader(pack, offset);
+      offset = next;
+      total += size;
+      let base;
+      if (typeNum === PACK_OBJ.OFS_DELTA) {
+        const distance = readOffsetVarint(pack, offset);
+        offset = distance.next;
+        base = commits.get(start - distance.value);
+      }
+      if (typeNum !== PACK_OBJ.COMMIT && typeNum !== PACK_OBJ.TAG && !base)
+        break;
+      const { output, bytesConsumed } = inflateZlibAt(pack, offset, Math.min(size, MAX_COMMIT_BYTES));
+      offset += bytesConsumed;
+      if (typeNum === PACK_OBJ.TAG)
+        continue;
+      const content = base ? applyDelta(base, output, MAX_COMMIT_BYTES) : output;
+      if (base)
+        total += content.length;
+      commits.set(start, content);
+      const text = TEXT_DECODER4.decode(content.subarray(46, 46 + 47));
+      parents.set(bytesToHex(await hasher.id("commit", content)), /^parent ([0-9a-f]{40})$/.exec(text)?.[1]);
+    }
+  } catch {}
+  return parents;
 }
 
 // src/git/repo-object-store.ts
@@ -3609,7 +3939,7 @@ function parseReceiveRequest(body) {
   return { commands, capabilities, shallow, pack: body.subarray(offset) };
 }
 function receiveResponse(commands, failure) {
-  const safeFailure = failure?.replace(/[\0\r\n]/g, " ").slice(0, 160);
+  const safeFailure = failure?.replace(/[\0\r\n]/g, " ").slice(0, 500);
   const parts = [pktLineString(`unpack ok
 `)];
   for (const command of commands) {
@@ -3625,6 +3955,19 @@ function receiveResponse(commands, failure) {
       "cache-control": "no-cache"
     }
   });
+}
+async function refuseLargePush({ commands, pack }, reason) {
+  const branches = commands.filter(({ name, newSha }) => name.startsWith("refs/heads/") && newSha !== ZERO_OID);
+  const half = await findOlderHalf(pack, branches.map(({ newSha }) => newSha));
+  const branch = branches.find(({ newSha }) => newSha === half?.tip);
+  return receiveResponse(commands, half && branch ? `${reason}; push the older half first: git push <remote> ` + `${half.commit.slice(0, 12)}:${branch.name}, then push again` : `${reason}; push fewer commits, or fewer files in one commit, at a time`);
+}
+async function refuseLongPush(beginning) {
+  try {
+    return await refuseLargePush(parseReceiveRequest(beginning), `this push is larger than ${MAX_PACK_BYTES / 1024 / 1024} MiB`);
+  } catch (error) {
+    return unpackFailure(error instanceof Error ? error.message : "invalid request");
+  }
 }
 function unpackFailure(message) {
   const safeMessage = message.replace(/[\0\r\n]/g, " ").slice(0, 160);
@@ -3656,7 +3999,7 @@ function nextRefsDoc(current, commands) {
 }
 async function handleReceivePack(bucket, repo, requestBody, hooks) {
   if (requestBody.byteLength > MAX_RECEIVE_PACK_REQUEST_BYTES) {
-    return unpackFailure(`receive-pack request exceeds the ${MAX_RECEIVE_PACK_REQUEST_BYTES}-byte limit`);
+    return refuseLongPush(requestBody);
   }
   const objectStore = repositoryObjectStore(bucket, repo);
   let receive;
@@ -3712,6 +4055,9 @@ async function handleReceivePack(bucket, repo, requestBody, hooks) {
       });
     }
   } catch (error) {
+    if (error instanceof PushTooLargeError) {
+      return refuseLargePush(receive, error.message);
+    }
     return receiveResponse(receive.commands, error instanceof Error ? error.message : "pack rejected");
   }
   for (let attempt = 1;; attempt++) {
@@ -3747,6 +4093,36 @@ async function handleReceivePack(bucket, repo, requestBody, hooks) {
 }
 
 // src/git/request-body.ts
+var USUAL_PUSH_BYTES = 8 * 1024 * 1024;
+async function readPushBody(request, maxBytes) {
+  const declared = Number(request.headers.get("content-length") ?? "NaN");
+  const isPlain = !request.headers.has("content-encoding");
+  if (declared <= maxBytes || !isPlain || !request.body) {
+    return readGitRequestBody(request, maxBytes, { allowGzip: false });
+  }
+  let bytes = new Uint8Array(Math.min(maxBytes, USUAL_PUSH_BYTES));
+  let length = 0;
+  let isTooLong = false;
+  const reader = request.body.getReader();
+  for (;; ) {
+    const { done, value } = await reader.read();
+    if (done)
+      break;
+    const end = length + value.byteLength;
+    if (end > maxBytes)
+      isTooLong = true;
+    if (isTooLong)
+      continue;
+    if (end > bytes.byteLength) {
+      const buffer = bytes.buffer;
+      bytes = new Uint8Array(buffer.transfer(maxBytes));
+    }
+    bytes.set(value, length);
+    length = end;
+  }
+  const received = bytes.subarray(0, length);
+  return isTooLong ? { ok: false, reason: "too_large", beginning: received } : { ok: true, bytes: received };
+}
 async function readGitRequestBody(request, maxBytes, options) {
   const declared = Number(request.headers.get("content-length") ?? "0");
   if (declared > maxBytes)
@@ -8821,7 +9197,7 @@ async function blameFile(store, startCommitSha, path, limits = {}) {
 var MAX_COMMITS = 100;
 var DEFAULT_COMMITS = 30;
 var MAX_BLOB_BYTES = 1024 * 1024;
-var MAX_COMMIT_BYTES = 256 * 1024;
+var MAX_COMMIT_BYTES2 = 256 * 1024;
 var MAX_TREE_BYTES = 4 * 1024 * 1024;
 var MAX_DIRECTORY_ENTRIES = 1e4;
 var MAX_HISTORY_WALK = 2000;
@@ -8970,7 +9346,7 @@ async function handleCommits(ctx, access) {
     let cursor = branch.sha;
     while (cursor && commits.length < limit && !visited.has(cursor)) {
       visited.add(cursor);
-      const commit = await getCommitData(objects, cursor, MAX_COMMIT_BYTES);
+      const commit = await getCommitData(objects, cursor, MAX_COMMIT_BYTES2);
       if (!commit)
         break;
       commits.push(shapeCommit(commit));
@@ -8980,7 +9356,7 @@ async function handleCommits(ctx, access) {
   } catch (error) {
     if (error instanceof GitObjectTooLargeError) {
       return errorResponse2(413, "commit_too_large", "Commit object too large.", {
-        maxBytes: MAX_COMMIT_BYTES
+        maxBytes: MAX_COMMIT_BYTES2
       });
     }
     throw error;
@@ -8988,7 +9364,7 @@ async function handleCommits(ctx, access) {
 }
 async function fileHistory(objects, repo, branch, path, limit) {
   const commits = [];
-  let cursor = await getCommitData(objects, branch.sha, MAX_COMMIT_BYTES);
+  let cursor = await getCommitData(objects, branch.sha, MAX_COMMIT_BYTES2);
   let cursorOid = cursor ? await blobOidAtPath2(objects, cursor.tree, path) : null;
   let walked = 0;
   let truncated = false;
@@ -8998,7 +9374,7 @@ async function fileHistory(objects, repo, branch, path, limit) {
       break;
     }
     const parentSha = cursor.parents[0] || null;
-    const parentCommit = parentSha ? await getCommitData(objects, parentSha, MAX_COMMIT_BYTES) : null;
+    const parentCommit = parentSha ? await getCommitData(objects, parentSha, MAX_COMMIT_BYTES2) : null;
     const parentOid = parentCommit ? await blobOidAtPath2(objects, parentCommit.tree, path) : null;
     if (cursorOid !== parentOid) {
       commits.push({
@@ -9026,11 +9402,11 @@ async function handleTree(ctx, access) {
   const objects = repositoryObjectStore(ctx.env.BUCKET, repo);
   let commit;
   try {
-    commit = await getCommitData(objects, branch.sha, MAX_COMMIT_BYTES);
+    commit = await getCommitData(objects, branch.sha, MAX_COMMIT_BYTES2);
   } catch (error) {
     if (error instanceof GitObjectTooLargeError) {
       return errorResponse2(413, "commit_too_large", "Commit object too large.", {
-        maxBytes: MAX_COMMIT_BYTES
+        maxBytes: MAX_COMMIT_BYTES2
       });
     }
     throw error;
@@ -9092,11 +9468,11 @@ async function handleBlob(ctx, access) {
   const objects = repositoryObjectStore(ctx.env.BUCKET, repo);
   let commit;
   try {
-    commit = await getCommitData(objects, branch.sha, MAX_COMMIT_BYTES);
+    commit = await getCommitData(objects, branch.sha, MAX_COMMIT_BYTES2);
   } catch (error) {
     if (error instanceof GitObjectTooLargeError) {
       return errorResponse2(413, "commit_too_large", "Commit object too large.", {
-        maxBytes: MAX_COMMIT_BYTES
+        maxBytes: MAX_COMMIT_BYTES2
       });
     }
     throw error;
@@ -9162,11 +9538,11 @@ async function handleCommitDetail(ctx, access) {
     throw error;
   }
   try {
-    const commit = await getCommitData(objects, sha, MAX_COMMIT_BYTES);
+    const commit = await getCommitData(objects, sha, MAX_COMMIT_BYTES2);
     if (!commit)
       return errorResponse2(404, "commit_not_found", "Commit not found.");
     const parentSha = commit.parents[0] ?? null;
-    const parent = parentSha ? await getCommitData(objects, parentSha, MAX_COMMIT_BYTES) : null;
+    const parent = parentSha ? await getCommitData(objects, parentSha, MAX_COMMIT_BYTES2) : null;
     const diff = await buildDiffPayload(objects, parent ? parent.tree : null, commit.tree, {
       includeHunks: true,
       maxFileBytes: MAX_BLOB_BYTES
@@ -9182,7 +9558,7 @@ async function handleCommitDetail(ctx, access) {
     }
     if (error instanceof GitObjectTooLargeError) {
       return errorResponse2(413, "commit_too_large", "Commit object too large.", {
-        maxBytes: MAX_COMMIT_BYTES
+        maxBytes: MAX_COMMIT_BYTES2
       });
     }
     throw error;
@@ -9207,18 +9583,18 @@ async function handleCompare(ctx, access) {
   const objects = repositoryObjectStore(ctx.env.BUCKET, repo);
   try {
     const { ahead, behind, hasMergeBase, mergeBaseSha } = await countCommitsBetween(objects, base.sha, head.sha);
-    const headCommit = await getCommitData(objects, head.sha, MAX_COMMIT_BYTES);
+    const headCommit = await getCommitData(objects, head.sha, MAX_COMMIT_BYTES2);
     if (!headCommit)
       return errorResponse2(404, "commit_not_found", "Commit not found.");
     const diffBaseSha = mergeBaseSha ?? base.sha;
-    const diffBaseCommit = await getCommitData(objects, diffBaseSha, MAX_COMMIT_BYTES);
+    const diffBaseCommit = await getCommitData(objects, diffBaseSha, MAX_COMMIT_BYTES2);
     const diff = await buildDiffPayload(objects, diffBaseCommit ? diffBaseCommit.tree : null, headCommit.tree, { includeHunks: true, maxFileBytes: MAX_BLOB_BYTES });
     const commits = [];
     const visited = new Set;
     let cursor = head.sha;
     while (cursor && cursor !== mergeBaseSha && commits.length < MAX_COMMITS && !visited.has(cursor)) {
       visited.add(cursor);
-      const commit = await getCommitData(objects, cursor, MAX_COMMIT_BYTES);
+      const commit = await getCommitData(objects, cursor, MAX_COMMIT_BYTES2);
       if (!commit)
         break;
       commits.push(shapeCommit(commit));
@@ -9248,7 +9624,7 @@ async function handleCompare(ctx, access) {
     }
     if (error instanceof GitObjectTooLargeError) {
       return errorResponse2(413, "commit_too_large", "Commit object too large.", {
-        maxBytes: MAX_COMMIT_BYTES
+        maxBytes: MAX_COMMIT_BYTES2
       });
     }
     throw error;
@@ -12176,7 +12552,7 @@ function isAuthorOrMaintainer2(access, authorId) {
 }
 
 // src/features/pulls/pull-crud.ts
-var MAX_COMMIT_BYTES2 = 256 * 1024;
+var MAX_COMMIT_BYTES3 = 256 * 1024;
 var MAX_BLOB_BYTES2 = 1024 * 1024;
 var MAX_PR_COMMITS = 250;
 function shortBranch(ref) {
@@ -12363,11 +12739,11 @@ async function threeDotBaseTree(ctx, prctx) {
     return { ok: false, response: errorResponse2(404, "branch_not_found", "Head or base branch no longer exists.") };
   }
   try {
-    const headCommit = await getCommitData(objects, head.sha, MAX_COMMIT_BYTES2);
+    const headCommit = await getCommitData(objects, head.sha, MAX_COMMIT_BYTES3);
     if (!headCommit)
       return { ok: false, response: errorResponse2(404, "commit_not_found", "Head commit not found.") };
     const mergeBase = await findMergeBase(objects, base.sha, head.sha);
-    const mbCommit = mergeBase ? await getCommitData(objects, mergeBase, MAX_COMMIT_BYTES2) : null;
+    const mbCommit = mergeBase ? await getCommitData(objects, mergeBase, MAX_COMMIT_BYTES3) : null;
     return {
       ok: true,
       baseTree: mbCommit ? mbCommit.tree : null,
@@ -12426,7 +12802,7 @@ async function handleCommits2(ctx, prctx) {
     let cursor = head.sha;
     while (cursor && cursor !== mergeBase && commits.length < MAX_PR_COMMITS && !visited.has(cursor)) {
       visited.add(cursor);
-      const commit = await getCommitData(objects, cursor, MAX_COMMIT_BYTES2);
+      const commit = await getCommitData(objects, cursor, MAX_COMMIT_BYTES3);
       if (!commit)
         break;
       commits.push({
@@ -16341,7 +16717,7 @@ async function combinedStatus(db, repoId, sha) {
 }
 
 // src/features/checks/http.ts
-var MAX_COMMIT_BYTES3 = 1 << 20;
+var MAX_COMMIT_BYTES4 = 1 << 20;
 var MAX_STRING = 65536;
 function repoKey3(access) {
   return `${access.repo.ownerLogin}/${access.repo.name}`;
@@ -16388,7 +16764,7 @@ async function resolveRefOrSha(bucket, repo, refOrSha) {
 async function commitExists(objects, sha) {
   if (!isValidSha(sha))
     return false;
-  const commit = await getCommitData(objects, sha, MAX_COMMIT_BYTES3);
+  const commit = await getCommitData(objects, sha, MAX_COMMIT_BYTES4);
   return commit !== null;
 }
 function outputKey(checkRunId) {
@@ -23657,7 +24033,7 @@ class ParseStatus {
     const arrayValue = [];
     for (const s of results) {
       if (s.status === "aborted")
-        return INVALID;
+        return INVALID2;
       if (s.status === "dirty")
         status.dirty();
       arrayValue.push(s.value);
@@ -23681,9 +24057,9 @@ class ParseStatus {
     for (const pair of pairs) {
       const { key, value } = pair;
       if (key.status === "aborted")
-        return INVALID;
+        return INVALID2;
       if (value.status === "aborted")
-        return INVALID;
+        return INVALID2;
       if (key.status === "dirty")
         status.dirty();
       if (value.status === "dirty")
@@ -23695,7 +24071,7 @@ class ParseStatus {
     return { status: status.value, value: finalObject };
   }
 }
-var INVALID = Object.freeze({
+var INVALID2 = Object.freeze({
   status: "aborted"
 });
 var DIRTY = (value) => ({ status: "dirty", value });
@@ -24152,7 +24528,7 @@ class ZodString extends ZodType {
         expected: ZodParsedType.string,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     const status = new ParseStatus;
     let ctx = undefined;
@@ -24710,7 +25086,7 @@ class ZodNumber extends ZodType {
         expected: ZodParsedType.number,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     let ctx = undefined;
     const status = new ParseStatus;
@@ -24994,7 +25370,7 @@ class ZodBigInt extends ZodType {
       expected: ZodParsedType.bigint,
       received: ctx.parsedType
     });
-    return INVALID;
+    return INVALID2;
   }
   gte(value, message) {
     return this.setLimit("min", value, true, errorUtil.toString(message));
@@ -25110,7 +25486,7 @@ class ZodBoolean extends ZodType {
         expected: ZodParsedType.boolean,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     return OK(input.data);
   }
@@ -25136,14 +25512,14 @@ class ZodDate extends ZodType {
         expected: ZodParsedType.date,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     if (Number.isNaN(input.data.getTime())) {
       const ctx = this._getOrReturnCtx(input);
       addIssueToContext(ctx, {
         code: ZodIssueCode.invalid_date
       });
-      return INVALID;
+      return INVALID2;
     }
     const status = new ParseStatus;
     let ctx = undefined;
@@ -25243,7 +25619,7 @@ class ZodSymbol extends ZodType {
         expected: ZodParsedType.symbol,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     return OK(input.data);
   }
@@ -25265,7 +25641,7 @@ class ZodUndefined extends ZodType {
         expected: ZodParsedType.undefined,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     return OK(input.data);
   }
@@ -25287,7 +25663,7 @@ class ZodNull extends ZodType {
         expected: ZodParsedType.null,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     return OK(input.data);
   }
@@ -25339,7 +25715,7 @@ class ZodNever extends ZodType {
       expected: ZodParsedType.never,
       received: ctx.parsedType
     });
-    return INVALID;
+    return INVALID2;
   }
 }
 ZodNever.create = (params) => {
@@ -25359,7 +25735,7 @@ class ZodVoid extends ZodType {
         expected: ZodParsedType.void,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     return OK(input.data);
   }
@@ -25381,7 +25757,7 @@ class ZodArray extends ZodType {
         expected: ZodParsedType.array,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     if (def.exactLength !== null) {
       const tooBig = ctx.data.length > def.exactLength.value;
@@ -25523,7 +25899,7 @@ class ZodObject extends ZodType {
         expected: ZodParsedType.object,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     const { status, ctx } = this._processInputParams(input);
     const { shape, keys: shapeKeys } = this._getCached();
@@ -25774,7 +26150,7 @@ class ZodUnion extends ZodType {
         code: ZodIssueCode.invalid_union,
         unionErrors
       });
-      return INVALID;
+      return INVALID2;
     }
     if (ctx.common.async) {
       return Promise.all(options.map(async (option) => {
@@ -25830,7 +26206,7 @@ class ZodUnion extends ZodType {
         code: ZodIssueCode.invalid_union,
         unionErrors
       });
-      return INVALID;
+      return INVALID2;
     }
   }
   get options() {
@@ -25885,7 +26261,7 @@ class ZodDiscriminatedUnion extends ZodType {
         expected: ZodParsedType.object,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     const discriminator = this.discriminator;
     const discriminatorValue = ctx.data[discriminator];
@@ -25896,7 +26272,7 @@ class ZodDiscriminatedUnion extends ZodType {
         options: Array.from(this.optionsMap.keys()),
         path: [discriminator]
       });
-      return INVALID;
+      return INVALID2;
     }
     if (ctx.common.async) {
       return option._parseAsync({
@@ -25988,14 +26364,14 @@ class ZodIntersection extends ZodType {
     const { status, ctx } = this._processInputParams(input);
     const handleParsed = (parsedLeft, parsedRight) => {
       if (isAborted(parsedLeft) || isAborted(parsedRight)) {
-        return INVALID;
+        return INVALID2;
       }
       const merged = mergeValues(parsedLeft.value, parsedRight.value);
       if (!merged.valid) {
         addIssueToContext(ctx, {
           code: ZodIssueCode.invalid_intersection_types
         });
-        return INVALID;
+        return INVALID2;
       }
       if (isDirty(parsedLeft) || isDirty(parsedRight)) {
         status.dirty();
@@ -26046,7 +26422,7 @@ class ZodTuple extends ZodType {
         expected: ZodParsedType.array,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     if (ctx.data.length < this._def.items.length) {
       addIssueToContext(ctx, {
@@ -26056,7 +26432,7 @@ class ZodTuple extends ZodType {
         exact: false,
         type: "array"
       });
-      return INVALID;
+      return INVALID2;
     }
     const rest = this._def.rest;
     if (!rest && ctx.data.length > this._def.items.length) {
@@ -26120,7 +26496,7 @@ class ZodRecord extends ZodType {
         expected: ZodParsedType.object,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     const pairs = [];
     const keyType = this._def.keyType;
@@ -26174,7 +26550,7 @@ class ZodMap extends ZodType {
         expected: ZodParsedType.map,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     const keyType = this._def.keyType;
     const valueType = this._def.valueType;
@@ -26191,7 +26567,7 @@ class ZodMap extends ZodType {
           const key = await pair.key;
           const value = await pair.value;
           if (key.status === "aborted" || value.status === "aborted") {
-            return INVALID;
+            return INVALID2;
           }
           if (key.status === "dirty" || value.status === "dirty") {
             status.dirty();
@@ -26206,7 +26582,7 @@ class ZodMap extends ZodType {
         const key = pair.key;
         const value = pair.value;
         if (key.status === "aborted" || value.status === "aborted") {
-          return INVALID;
+          return INVALID2;
         }
         if (key.status === "dirty" || value.status === "dirty") {
           status.dirty();
@@ -26235,7 +26611,7 @@ class ZodSet extends ZodType {
         expected: ZodParsedType.set,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     const def = this._def;
     if (def.minSize !== null) {
@@ -26269,7 +26645,7 @@ class ZodSet extends ZodType {
       const parsedSet = new Set;
       for (const element of elements) {
         if (element.status === "aborted")
-          return INVALID;
+          return INVALID2;
         if (element.status === "dirty")
           status.dirty();
         parsedSet.add(element.value);
@@ -26325,7 +26701,7 @@ class ZodFunction extends ZodType {
         expected: ZodParsedType.function,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     function makeArgsIssue(args, error) {
       return makeIssue({
@@ -26445,7 +26821,7 @@ class ZodLiteral extends ZodType {
         code: ZodIssueCode.invalid_literal,
         expected: this._def.value
       });
-      return INVALID;
+      return INVALID2;
     }
     return { status: "valid", value: input.data };
   }
@@ -26478,7 +26854,7 @@ class ZodEnum extends ZodType {
         received: ctx.parsedType,
         code: ZodIssueCode.invalid_type
       });
-      return INVALID;
+      return INVALID2;
     }
     if (!this._cache) {
       this._cache = new Set(this._def.values);
@@ -26491,7 +26867,7 @@ class ZodEnum extends ZodType {
         code: ZodIssueCode.invalid_enum_value,
         options: expectedValues
       });
-      return INVALID;
+      return INVALID2;
     }
     return OK(input.data);
   }
@@ -26545,7 +26921,7 @@ class ZodNativeEnum extends ZodType {
         received: ctx.parsedType,
         code: ZodIssueCode.invalid_type
       });
-      return INVALID;
+      return INVALID2;
     }
     if (!this._cache) {
       this._cache = new Set(util.getValidEnumValues(this._def.values));
@@ -26557,7 +26933,7 @@ class ZodNativeEnum extends ZodType {
         code: ZodIssueCode.invalid_enum_value,
         options: expectedValues
       });
-      return INVALID;
+      return INVALID2;
     }
     return OK(input.data);
   }
@@ -26585,7 +26961,7 @@ class ZodPromise extends ZodType {
         expected: ZodParsedType.promise,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     const promisified = ctx.parsedType === ZodParsedType.promise ? ctx.data : Promise.resolve(ctx.data);
     return OK(promisified.then((data) => {
@@ -26633,14 +27009,14 @@ class ZodEffects extends ZodType {
       if (ctx.common.async) {
         return Promise.resolve(processed).then(async (processed) => {
           if (status.value === "aborted")
-            return INVALID;
+            return INVALID2;
           const result = await this._def.schema._parseAsync({
             data: processed,
             path: ctx.path,
             parent: ctx
           });
           if (result.status === "aborted")
-            return INVALID;
+            return INVALID2;
           if (result.status === "dirty")
             return DIRTY(result.value);
           if (status.value === "dirty")
@@ -26649,14 +27025,14 @@ class ZodEffects extends ZodType {
         });
       } else {
         if (status.value === "aborted")
-          return INVALID;
+          return INVALID2;
         const result = this._def.schema._parseSync({
           data: processed,
           path: ctx.path,
           parent: ctx
         });
         if (result.status === "aborted")
-          return INVALID;
+          return INVALID2;
         if (result.status === "dirty")
           return DIRTY(result.value);
         if (status.value === "dirty")
@@ -26682,7 +27058,7 @@ class ZodEffects extends ZodType {
           parent: ctx
         });
         if (inner.status === "aborted")
-          return INVALID;
+          return INVALID2;
         if (inner.status === "dirty")
           status.dirty();
         executeRefinement(inner.value);
@@ -26690,7 +27066,7 @@ class ZodEffects extends ZodType {
       } else {
         return this._def.schema._parseAsync({ data: ctx.data, path: ctx.path, parent: ctx }).then((inner) => {
           if (inner.status === "aborted")
-            return INVALID;
+            return INVALID2;
           if (inner.status === "dirty")
             status.dirty();
           return executeRefinement(inner.value).then(() => {
@@ -26707,7 +27083,7 @@ class ZodEffects extends ZodType {
           parent: ctx
         });
         if (!isValid(base))
-          return INVALID;
+          return INVALID2;
         const result = effect.transform(base.value, checkCtx);
         if (result instanceof Promise) {
           throw new Error(`Asynchronous transform encountered during synchronous parse operation. Use .parseAsync instead.`);
@@ -26716,7 +27092,7 @@ class ZodEffects extends ZodType {
       } else {
         return this._def.schema._parseAsync({ data: ctx.data, path: ctx.path, parent: ctx }).then((base) => {
           if (!isValid(base))
-            return INVALID;
+            return INVALID2;
           return Promise.resolve(effect.transform(base.value, checkCtx)).then((result) => ({
             status: status.value,
             value: result
@@ -26873,7 +27249,7 @@ class ZodNaN extends ZodType {
         expected: ZodParsedType.nan,
         received: ctx.parsedType
       });
-      return INVALID;
+      return INVALID2;
     }
     return { status: "valid", value: input.data };
   }
@@ -26912,7 +27288,7 @@ class ZodPipeline extends ZodType {
           parent: ctx
         });
         if (inResult.status === "aborted")
-          return INVALID;
+          return INVALID2;
         if (inResult.status === "dirty") {
           status.dirty();
           return DIRTY(inResult.value);
@@ -26932,7 +27308,7 @@ class ZodPipeline extends ZodType {
         parent: ctx
       });
       if (inResult.status === "aborted")
-        return INVALID;
+        return INVALID2;
       if (inResult.status === "dirty") {
         status.dirty();
         return {
@@ -28294,7 +28670,7 @@ async function decryptWorkflowSecret(db, repoId, name, keyMaterial) {
 }
 
 // src/features/actions/http.ts
-var MAX_COMMIT_BYTES4 = 1 << 20;
+var MAX_COMMIT_BYTES5 = 1 << 20;
 function repoKey4(access) {
   return `${access.repo.ownerLogin}/${access.repo.name}`;
 }
@@ -28319,7 +28695,7 @@ async function resolveBranchSha(bucket, repo, branch) {
   return hit?.sha ?? null;
 }
 async function loadWorkflowFile(objects, commitSha, path) {
-  const commit = await getCommitData(objects, commitSha, MAX_COMMIT_BYTES4);
+  const commit = await getCommitData(objects, commitSha, MAX_COMMIT_BYTES5);
   if (!commit)
     return null;
   const entry = await getEntryAtPath(objects, commit.tree, path);
@@ -29452,7 +29828,7 @@ function writeTar(entries) {
 
 // src/features/actions/runner/internal-routes.ts
 var INTERNAL_PREFIX = "/internal/actions/";
-var MAX_COMMIT_BYTES5 = 1 << 20;
+var MAX_COMMIT_BYTES6 = 1 << 20;
 var MAX_CHECKOUT_FILE_BYTES = 32 * 1024 * 1024;
 var MAX_ARTIFACT_BYTES = DEFAULT_RUNNER_POLICY.resources.maxArtifactBytes;
 var MAX_STEP_LOG_BYTES = DEFAULT_RUNNER_POLICY.resources.maxStepLogBytes;
@@ -29535,7 +29911,7 @@ async function checkout(db, gitBucket, url, claims) {
   if (!located)
     return json6(404, { error: "run_not_found" });
   const objects = repositoryObjectStore(gitBucket, located.repoKey);
-  const commit = await getCommitData(objects, located.sha, MAX_COMMIT_BYTES5);
+  const commit = await getCommitData(objects, located.sha, MAX_COMMIT_BYTES6);
   if (!commit)
     return json6(404, { error: "commit_not_found" });
   const files = await flattenTree(objects, commit.tree, "", { symlinks: "skip" });
@@ -30163,11 +30539,12 @@ async function dispatchRequest(request, env, scope, interfaceUserInfoFetch) {
   if (route.suffix === "/info/refs") {
     return handleInfoRefs(env.BUCKET, route.repo, service);
   }
-  const maxRequestBytes = service === "git-receive-pack" ? MAX_RECEIVE_PACK_REQUEST_BYTES : MAX_UPLOAD_PACK_REQUEST_BYTES;
-  const read = await readGitRequestBody(request, maxRequestBytes, {
-    allowGzip: service === "git-upload-pack"
+  const read = service === "git-receive-pack" ? await readPushBody(request, MAX_RECEIVE_PACK_REQUEST_BYTES) : await readGitRequestBody(request, MAX_UPLOAD_PACK_REQUEST_BYTES, {
+    allowGzip: true
   });
   if (!read.ok) {
+    if (read.beginning)
+      return refuseLongPush(read.beginning);
     const prefix = service === "git-receive-pack" ? "receive_pack" : "upload_pack";
     if (read.reason === "too_large") {
       return json7({ error: `${prefix}_too_large` }, 413);
@@ -30224,7 +30601,11 @@ async function scheduledHandler(_controller, env, ctx) {
 }
 function createGitWorker(interfaceUserInfoFetch) {
   return {
-    fetch: (request, env, ctx) => fetchHandler(request, env, ctx, interfaceUserInfoFetch),
+    fetch: (request, env, ctx) => {
+      const answer = fetchHandler(request, env, ctx, interfaceUserInfoFetch);
+      ctx?.waitUntil(answer.then(() => {}, () => {}));
+      return answer;
+    },
     queue: (batch, env) => handleWorkflowQueue(batch, env),
     scheduled: (controller, env, ctx) => scheduledHandler(controller, env, ctx)
   };
