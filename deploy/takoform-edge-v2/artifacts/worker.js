@@ -4385,31 +4385,137 @@ function chunkForD1In(values, size = D1_IN_CHUNK) {
 function createDbClient(binding, options) {
   return new DbClient(binding, options);
 }
-// src/features/repos/branch-pattern.ts
-function matchBranchPattern(pattern, branch) {
-  if (pattern === branch)
-    return true;
-  let source = "^";
-  for (let index = 0;index < pattern.length; index += 1) {
-    const char = pattern[index];
-    if (char === "*") {
-      if (pattern[index + 1] === "*") {
-        source += ".*";
-        index += 1;
-      } else {
-        source += "[^/]*";
-      }
-    } else if (char === "?") {
-      source += "[^/]";
+// src/glob-match.ts
+class GlobWorkError extends Error {
+}
+var ANY_ONE = -1;
+var STAR = -2;
+var GLOBSTAR = -3;
+var DIRECTORIES = -4;
+var SLASH2 = 47;
+var ASTERISK = 42;
+var QUESTION_MARK = 63;
+var STEPS_PER_COMPARISON = 8;
+var STEPS_PER_TABLE = 24;
+function codePoints(text) {
+  const points = [];
+  for (let i = 0;i < text.length; i++) {
+    const point = text.codePointAt(i);
+    if (point > 65535)
+      i++;
+    points.push(point);
+  }
+  return points;
+}
+function compileGlob(glob, options = {}) {
+  const chars = codePoints(glob);
+  const tokens = [];
+  for (let i = 0;i < chars.length; i++) {
+    if (chars[i] === QUESTION_MARK) {
+      tokens.push(ANY_ONE);
+    } else if (chars[i] !== ASTERISK) {
+      tokens.push(chars[i]);
+    } else if (chars[i + 1] !== ASTERISK) {
+      tokens.push(STAR);
+    } else if (options.optionalDirectories && chars[i + 2] === SLASH2) {
+      tokens.push(DIRECTORIES);
+      i += 2;
     } else {
-      source += char.replace(/[.+^${}()|[\]\\]/gu, "\\$&");
+      tokens.push(GLOBSTAR);
+      i += 1;
     }
   }
-  try {
-    return new RegExp(`${source}$`, "u").test(branch);
-  } catch {
-    return false;
+  return tokens;
+}
+function globMatch(glob, value, options = {}) {
+  return matchesGlob(compileGlob(glob, options), codePoints(value));
+}
+function matchesGlob(glob, name, work) {
+  const size = glob.length;
+  const length = name.length;
+  let head = 0;
+  while (head < size && head < length && glob[head] >= ANY_ONE && takes(glob[head], name[head]))
+    head++;
+  if (head === size || glob[head] >= ANY_ONE) {
+    spend(work, STEPS_PER_COMPARISON + head);
+    return head === size && head === length;
   }
+  let tail = 0;
+  while (head + tail < length && glob[size - 1 - tail] >= ANY_ONE && takes(glob[size - 1 - tail], name[length - 1 - tail]))
+    tail++;
+  spend(work, STEPS_PER_COMPARISON + head + tail);
+  if (glob[size - 1 - tail] >= ANY_ONE)
+    return false;
+  spend(work, STEPS_PER_TABLE);
+  const width = length - tail - head;
+  let rest = new Uint8Array(width + 1);
+  let current = new Uint8Array(width + 1);
+  let low = width;
+  let high = width;
+  rest[width] = 1;
+  for (let i = size - 1 - tail;i >= head; i--) {
+    const token = glob[i];
+    let lowest = -1;
+    let highest = -1;
+    let j = high;
+    if (token >= ANY_ONE) {
+      for (j--;j >= 0 && j + 1 >= low; j--) {
+        const char = name[head + j];
+        const hit = token === ANY_ONE ? char !== SLASH2 : char === token;
+        current[j] = hit ? rest[j + 1] : 0;
+        if (current[j] === 1) {
+          lowest = j;
+          if (highest < 0)
+            highest = j;
+        }
+      }
+    } else {
+      highest = high;
+      if (token === STAR) {
+        let run = 0;
+        for (;j >= 0; j--) {
+          if (j < high && name[head + j] === SLASH2)
+            run = 0;
+          if (j >= low)
+            run |= rest[j];
+          else if (run === 0)
+            break;
+          current[j] = run;
+          if (run === 1)
+            lowest = j;
+        }
+      } else if (token === GLOBSTAR) {
+        current.fill(1, 0, high + 1);
+        lowest = 0;
+        j = -1;
+      } else {
+        let behind = 0;
+        for (;j >= 0; j--) {
+          if (behind === 0 && j + 1 < low)
+            break;
+          if (j < high && name[head + j] === SLASH2 && j + 1 >= low)
+            behind |= rest[j + 1];
+          current[j] = j >= low ? rest[j] | behind : behind;
+          if (current[j] === 1)
+            lowest = j;
+        }
+      }
+    }
+    spend(work, high - j + 1);
+    if (lowest < 0)
+      return false;
+    low = lowest;
+    high = highest;
+    [rest, current] = [current, rest];
+  }
+  return low === 0;
+}
+function takes(token, char) {
+  return token === ANY_ONE ? char !== SLASH2 : char === token;
+}
+function spend(work, steps) {
+  if (work && (work.left -= steps) < 0)
+    throw new GlobWorkError("glob work limit");
 }
 
 // src/contract/v1.ts
@@ -4607,7 +4713,7 @@ async function checkBranchProtection(db, repo, principal, role, action, ref, upd
   let everyRuleAllowsForcePush = true;
   const deleting = update?.newSha === "0".repeat(40);
   for (const rule of rules) {
-    if (!matchBranchPattern(rule.pattern, branch))
+    if (!globMatch(rule.pattern, branch))
       continue;
     const adminBypass = rule.enforce_admins === 0 && roleAtLeast(role, "maintainer");
     if (adminBypass)
@@ -5798,7 +5904,7 @@ async function handleMcp(request, env, interfaceUserInfoFetch) {
     return jsonRpcResult(body.id, {
       protocolVersion: MCP_PROTOCOL_VERSION,
       capabilities: { tools: {} },
-      serverInfo: { name: "takos-git", version: "0.8.1" }
+      serverInfo: { name: "takos-git", version: "0.8.2" }
     });
   }
   if (body.method === "notifications/initialized")
@@ -8334,6 +8440,7 @@ function csrfGuard(ctx, auth) {
 
 // src/features/repos/branch-protection.ts
 var MAX_BODY_BYTES = 32 * 1024;
+var MAX_BRANCH_RULES = 100;
 function ruleDto(row) {
   return {
     pattern: row.pattern,
@@ -8426,11 +8533,13 @@ var putRule = async (ctx) => {
   if (!body)
     return errorResponse2(400, "invalid_body", "Invalid request body.");
   const now = ctx.db.now();
-  await ctx.db.run(`INSERT INTO branch_protection_rules
+  const written = await ctx.db.run(`INSERT INTO branch_protection_rules
        (id, repo_id, pattern, required_reviews, dismiss_stale_reviews, require_code_owner,
         required_status_checks, strict_status_checks, enforce_admins, restrict_push,
         push_allowlist, allow_force_push, allow_deletions, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      WHERE (SELECT COUNT(*) FROM branch_protection_rules WHERE repo_id = ?) < ?
+         OR EXISTS (SELECT 1 FROM branch_protection_rules WHERE repo_id = ? AND pattern = ?)
      ON CONFLICT(repo_id, pattern) DO UPDATE SET
         required_reviews = excluded.required_reviews,
         dismiss_stale_reviews = excluded.dismiss_stale_reviews,
@@ -8457,8 +8566,15 @@ var putRule = async (ctx) => {
     bool01(body.allowForcePush),
     bool01(body.allowDeletions),
     now,
-    now
+    now,
+    access.repo.id,
+    MAX_BRANCH_RULES,
+    access.repo.id,
+    pattern
   ]);
+  if (Number(written.meta.changes ?? 0) === 0) {
+    return errorResponse2(409, "branch_rule_limit", `This repository already has ${MAX_BRANCH_RULES} branch protection rules. Delete one, or cover several branches with one pattern.`);
+  }
   const row = await ctx.db.queryOne(`SELECT * FROM branch_protection_rules WHERE repo_id = ? AND pattern = ? LIMIT 1`, [access.repo.id, pattern]);
   return json5({ rule: row ? ruleDto(row) : null }, 200);
 };
@@ -13601,7 +13717,7 @@ async function evaluateMergeProtection(db, repoId, prId, baseRef, headSha, role,
   } catch {
     return { ok: false, code: "protection_unreadable", message: "Branch protection could not be evaluated." };
   }
-  const matching = rules.filter((rule) => matchBranchPattern(rule.pattern, baseRef));
+  const matching = rules.filter((rule) => globMatch(rule.pattern, baseRef));
   if (matching.length === 0)
     return { ok: true };
   const needReviews = matching.some((rule) => rule.required_reviews > 0 || rule.require_code_owner === 1);
@@ -13620,6 +13736,8 @@ async function evaluateMergeProtection(db, repoId, prId, baseRef, headSha, role,
       };
     }
   }
+  let ownership;
+  const ownerReviews = new Map;
   for (const rule of matching) {
     const adminBypass = rule.enforce_admins === 0 && roleAtLeast(role, "maintainer");
     if (adminBypass)
@@ -13670,9 +13788,14 @@ async function evaluateMergeProtection(db, repoId, prId, baseRef, headSha, role,
         };
       }
       if (rule.require_code_owner === 1) {
-        const owners = await evaluateCodeOwners(db, repoId, context, headSha, verdicts.approvedReviewerIds);
-        if (!owners.ok)
-          return owners.result;
+        let review = ownerReviews.get(rule.dismiss_stale_reviews);
+        if (!review) {
+          ownership ??= readOwnership(context, headSha);
+          review = await evaluateCodeOwners(db, repoId, await ownership, verdicts.approvedReviewerIds);
+          ownerReviews.set(rule.dismiss_stale_reviews, review);
+        }
+        if (!review.ok)
+          return review;
       }
     }
     if (contexts.length > 0) {
@@ -13799,6 +13922,8 @@ var CODEOWNERS_PATHS = [
 var MAX_CODEOWNERS_BYTES = 256 * 1024;
 var MAX_CODEOWNERS_RULES = 2000;
 var MAX_CODEOWNER_DIFF_FILES = 1e4;
+var MAX_CODEOWNERS_WORK = 500000000;
+var PATH_CHARACTER_STEPS = 2;
 async function readCodeOwnerRules(objects, baseSha) {
   const commit = await getCommitData(objects, baseSha);
   if (!commit)
@@ -13826,7 +13951,7 @@ async function readCodeOwnerRules(objects, baseSha) {
       const owners = fields.filter((field) => field.startsWith("@") && field.length > 1).map((field) => field.slice(1));
       if (owners.length === 0)
         continue;
-      rules.push({ pattern, owners });
+      rules.push({ ...codeOwnerGlob(pattern), owners });
       if (rules.length > MAX_CODEOWNERS_RULES) {
         throw new Error("CODEOWNERS has too many rules");
       }
@@ -13835,40 +13960,25 @@ async function readCodeOwnerRules(objects, baseSha) {
   }
   return null;
 }
-function codeOwnerGlob(pattern, path) {
+function codeOwnerGlob(pattern) {
   let normalized = pattern.replace(/^\/+/u, "");
   if (normalized.endsWith("/"))
     normalized += "**";
-  const basenameOnly = !normalized.includes("/");
-  let source = "";
-  for (let index = 0;index < normalized.length; index += 1) {
-    const char = normalized[index];
-    if (char === "*" && normalized[index + 1] === "*") {
-      if (normalized[index + 2] === "/") {
-        source += "(?:.*/)?";
-        index += 2;
-      } else {
-        source += ".*";
-        index += 1;
-      }
-    } else if (char === "*") {
-      source += "[^/]*";
-    } else if (char === "?") {
-      source += "[^/]";
-    } else {
-      source += char.replace(/[.+^${}()|[\]\\]/gu, "\\$&");
-    }
-  }
-  const candidate = basenameOnly ? path.split("/").pop() ?? path : path;
-  return new RegExp(`^${source}$`, "u").test(candidate);
+  return {
+    glob: compileGlob(normalized, { optionalDirectories: true }),
+    fileName: !normalized.includes("/")
+  };
 }
-function ownersForPath(rules, path) {
-  let owners = [];
-  for (const rule of rules) {
-    if (codeOwnerGlob(rule.pattern, path))
-      owners = rule.owners;
+function ownersForPath(rules, path, work) {
+  work.left -= path.length * PATH_CHARACTER_STEPS;
+  const full = codePoints(path);
+  const fileName = codePoints(path.slice(path.lastIndexOf("/") + 1));
+  for (let index = rules.length - 1;index >= 0; index -= 1) {
+    const rule = rules[index];
+    if (matchesGlob(rule.glob, rule.fileName ? fileName : full, work))
+      return rule.owners;
   }
-  return owners;
+  return [];
 }
 async function approvedOwnerAliases(db, repoId, reviewerIds) {
   if (reviewerIds.size === 0) {
@@ -13919,18 +14029,15 @@ async function approvedOwnerAliases(db, repoId, reviewerIds) {
   }
   return { subjects, aliases };
 }
-async function evaluateCodeOwners(db, repoId, context, headSha, approvedReviewerIds) {
+async function readOwnership(context, headSha) {
   try {
     const objects = repositoryObjectStore(context.bucket, context.repoKey);
     const rules = await readCodeOwnerRules(objects, context.baseSha);
     if (!rules) {
       return {
         ok: false,
-        result: {
-          ok: false,
-          code: "codeowners_missing",
-          message: "This branch requires code-owner review but has no CODEOWNERS file."
-        }
+        code: "codeowners_missing",
+        message: "This branch requires code-owner review but has no CODEOWNERS file."
       };
     }
     const [baseCommit, headCommit] = await Promise.all([
@@ -13943,43 +14050,63 @@ async function evaluateCodeOwners(db, repoId, context, headSha, approvedReviewer
       maxEntries: MAX_CODEOWNER_DIFF_FILES,
       maxDepth: 50
     });
-    const paths = new Set;
+    const changed = new Set;
     for (const entry of diff) {
-      paths.add(entry.path);
+      changed.add(entry.path);
       if (entry.oldPath)
-        paths.add(entry.oldPath);
+        changed.add(entry.oldPath);
     }
+    const work = { left: MAX_CODEOWNERS_WORK };
+    const paths = [];
+    for (const path of changed) {
+      const owners = ownersForPath(rules, path, work);
+      if (owners.length > 0)
+        paths.push({ path, owners });
+    }
+    return { ok: true, paths };
+  } catch (error) {
+    if (error instanceof GlobWorkError) {
+      return {
+        ok: false,
+        code: "codeowners_too_large",
+        message: "CODEOWNERS has too many or too long patterns for the files changed here. Shorten CODEOWNERS on the base branch, or split the change into smaller pull requests."
+      };
+    }
+    return CODEOWNERS_UNREADABLE;
+  }
+}
+var CODEOWNERS_UNREADABLE = {
+  ok: false,
+  code: "codeowners_unreadable",
+  message: "CODEOWNERS could not be evaluated safely."
+};
+async function evaluateCodeOwners(db, repoId, ownership, approvedReviewerIds) {
+  if (!ownership.ok)
+    return ownership;
+  try {
     const identities = await approvedOwnerAliases(db, repoId, approvedReviewerIds);
+    const approvals = new Map;
     const missing = [];
-    for (const path of paths) {
-      const owners = ownersForPath(rules, path);
-      if (owners.length === 0)
-        continue;
-      const approved = owners.some((owner) => identities.subjects.has(owner) || identities.aliases.has(owner.toLowerCase()));
+    for (const { path, owners } of ownership.paths) {
+      let approved = approvals.get(owners);
+      if (approved === undefined) {
+        approved = owners.some((owner) => identities.subjects.has(owner) || identities.aliases.has(owner.toLowerCase()));
+        approvals.set(owners, approved);
+      }
       if (!approved && missing.length < 20)
         missing.push(path);
     }
     if (missing.length > 0) {
       return {
         ok: false,
-        result: {
-          ok: false,
-          code: "code_owner_review_required",
-          message: "A code owner must approve every owned changed path.",
-          details: { paths: missing }
-        }
+        code: "code_owner_review_required",
+        message: "A code owner must approve every owned changed path.",
+        details: { paths: missing }
       };
     }
     return { ok: true };
   } catch {
-    return {
-      ok: false,
-      result: {
-        ok: false,
-        code: "codeowners_unreadable",
-        message: "CODEOWNERS could not be evaluated safely."
-      }
-    };
+    return CODEOWNERS_UNREADABLE;
   }
 }
 function parseJsonArray2(json) {
@@ -27963,57 +28090,6 @@ function validateSemantics(workflow) {
     }
   }
   return diagnostics;
-}
-// src/features/actions/engine/glob-match.ts
-var GLOB_TOKEN_CACHE_MAX = 2048;
-var globTokenCache = new Map;
-function tokenizeGlob(glob) {
-  const cached = globTokenCache.get(glob);
-  if (cached)
-    return cached;
-  const tokens = [];
-  for (let i = 0;i < glob.length; i++) {
-    const ch = glob[i];
-    if (ch === "*") {
-      if (glob[i + 1] === "*") {
-        tokens.push({ t: "globstar" });
-        i++;
-      } else {
-        tokens.push({ t: "star" });
-      }
-    } else if (ch === "?") {
-      tokens.push({ t: "any1" });
-    } else {
-      tokens.push({ t: "lit", c: ch });
-    }
-  }
-  if (globTokenCache.size >= GLOB_TOKEN_CACHE_MAX)
-    globTokenCache.clear();
-  globTokenCache.set(glob, tokens);
-  return tokens;
-}
-function globMatch(glob, value) {
-  const tokens = tokenizeGlob(glob);
-  const n = tokens.length;
-  const m = value.length;
-  let prev = new Array(m + 1).fill(false);
-  prev[m] = true;
-  for (let i = n - 1;i >= 0; i--) {
-    const tok = tokens[i];
-    const cur = new Array(m + 1).fill(false);
-    for (let j = m;j >= 0; j--) {
-      if (tok.t === "star" || tok.t === "globstar") {
-        const canConsume = j < m && (tok.t === "globstar" || value[j] !== "/") && cur[j + 1];
-        cur[j] = prev[j] || canConsume;
-      } else if (tok.t === "any1") {
-        cur[j] = j < m && value[j] !== "/" && prev[j + 1];
-      } else {
-        cur[j] = j < m && value[j] === tok.c && prev[j + 1];
-      }
-    }
-    prev = cur;
-  }
-  return prev[0];
 }
 // src/features/actions/discovery.ts
 var WORKFLOWS_DIR = ".github/workflows";

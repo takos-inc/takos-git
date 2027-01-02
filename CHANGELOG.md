@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.8.2 — Branch rules and CODEOWNERS answer in a bounded time
+
+- A name that almost matches a pattern with many wildcards no longer keeps the
+  Worker busy. Branch rules, CODEOWNERS and the filters of workflows now share one
+  matcher. Patterns match the same names as before, with two exceptions: `**` also
+  matches a line break in a path, and `?` matches one whole character, an emoji
+  included.
+- A merge is refused with `codeowners_too_large` when CODEOWNERS and the changed
+  files need too much work together. Shorten CODEOWNERS, or split the change. 1,000
+  rules and 3,000 changed files are far below the limit.
+- A repository can have 100 branch protection rules; creating one more answers 409
+  `branch_rule_limit`. A repository that already has more keeps them all, and can
+  change and delete them.
+- Updating: install the new version; there is nothing to configure or to migrate.
+
 ## v0.8.1 — A momentary sign-in outage no longer looks like a refusal
 
 - When the sign-in service fails for a moment, Takos Git asks it once more. If there
