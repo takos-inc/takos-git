@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.8.1 — A momentary sign-in outage no longer looks like a refusal
+
+- When the sign-in service fails for a moment, Takos Git asks it once more. If there
+  is still no answer, Git, the API and MCP answer 503 with `Retry-After`. Access
+  tokens issued through Takosumi used to get 401, and a reply that broke off could
+  end a browser session.
+- When the sign-in service itself refuses an account, the request is refused. It used
+  to be reported as an outage.
+- A sign-in that fails on the way back to the app shows a page, in Japanese or
+  English, that says what happened and offers to sign in again. It used to show raw
+  JSON.
+- Updating: install the new version; there is nothing to configure or to migrate.
+
 ## v0.8.0 — Push and clone ordinary repositories
 
 - A push stores its objects in Git packs. Pushing or cloning a repository of 2,500

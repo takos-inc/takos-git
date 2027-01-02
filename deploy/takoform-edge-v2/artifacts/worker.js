@@ -4159,8 +4159,77 @@ async function readGitRequestBody(request, maxBytes, options) {
   }
 }
 
-// src/interface-oauth-auth.ts
+// src/userinfo.ts
+var USERINFO_TIMEOUT_MS = 1e4;
 var MAX_USERINFO_BYTES = 64 * 1024;
+var ACCOUNTS_RETRY_AFTER = { "retry-after": "5" };
+async function readBoundedJson(response) {
+  const contentLength = response.headers.get("content-length");
+  if (contentLength && Number(contentLength) > MAX_USERINFO_BYTES)
+    return null;
+  const reader = response.body?.getReader();
+  if (!reader)
+    return null;
+  const chunks = [];
+  let total = 0;
+  for (;; ) {
+    const { done, value } = await reader.read();
+    if (done)
+      break;
+    if (!value)
+      continue;
+    total += value.byteLength;
+    if (total > MAX_USERINFO_BYTES) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    return null;
+  }
+}
+async function readUserInfo(endpoint, accessToken, fetchImpl = fetch) {
+  const signal = AbortSignal.timeout(USERINFO_TIMEOUT_MS);
+  const attempt = async () => {
+    try {
+      const response = await fetchImpl(endpoint, {
+        method: "GET",
+        headers: {
+          accept: "application/json",
+          authorization: `Bearer ${accessToken}`
+        },
+        redirect: "manual",
+        signal
+      });
+      if (response.status === 200) {
+        const claims = await readBoundedJson(response);
+        return claims === null ? null : { kind: "claims", claims };
+      }
+      response.body?.cancel().catch(() => {});
+      if (response.status === 401 || response.status === 403) {
+        return { kind: "refused", status: response.status };
+      }
+      return response.status >= 500 ? null : { kind: "unavailable" };
+    } catch {
+      return null;
+    }
+  };
+  return await attempt() ?? (signal.aborted ? null : await attempt()) ?? { kind: "unavailable" };
+}
+function accountsUnavailable() {
+  return Response.json({ error: "accounts_unavailable" }, { status: 503, headers: ACCOUNTS_RETRY_AFTER });
+}
+
+// src/interface-oauth-auth.ts
 var MAX_INTERFACE_BEARER_LENGTH = 8192;
 var MAX_EVIDENCE_ID_LENGTH = 512;
 var INTERFACE_TOKEN_PREFIX = "taksrv_";
@@ -4227,40 +4296,6 @@ function requestTargetsResource(request, resourceUri) {
 function hasValidInterfaceOAuthConfiguration(input) {
   return userInfoEndpoint(input.issuerUrl) !== null && canonicalResourceUri(input.audience ?? "") !== null && (input.workspaceId === undefined || boundedId(input.workspaceId)) && (input.capsuleId === undefined || boundedId(input.capsuleId)) && (boundedId(input.capsuleId) || boundedId(input.workspaceId));
 }
-async function readBoundedJson(response) {
-  const contentLength = response.headers.get("content-length");
-  if (contentLength && Number(contentLength) > MAX_USERINFO_BYTES)
-    return null;
-  const reader = response.body?.getReader();
-  if (!reader)
-    return null;
-  const chunks = [];
-  let total = 0;
-  for (;; ) {
-    const { done, value } = await reader.read();
-    if (done)
-      break;
-    if (!value)
-      continue;
-    total += value.byteLength;
-    if (total > MAX_USERINFO_BYTES) {
-      await reader.cancel();
-      return null;
-    }
-    chunks.push(value);
-  }
-  const body = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  try {
-    return JSON.parse(new TextDecoder().decode(body));
-  } catch {
-    return null;
-  }
-}
 async function verifyInterfaceOAuthCredential(request, token, expectedPermission, options) {
   const endpoint = userInfoEndpoint(options.issuerUrl);
   const expectedAudience = canonicalResourceUri(options.expectedAudience);
@@ -4269,36 +4304,26 @@ async function verifyInterfaceOAuthCredential(request, token, expectedPermission
   if (!endpoint || !expectedAudience || options.expectedWorkspaceId !== undefined && !boundedId(expectedWorkspaceId) || options.expectedCapsuleId !== undefined && !boundedId(expectedCapsuleId) || !expectedCapsuleId && !boundedId(expectedWorkspaceId) || !validPermission(expectedPermission) || !requestTargetsResource(request, expectedAudience) || !token.startsWith(INTERFACE_TOKEN_PREFIX) || token.length <= INTERFACE_TOKEN_PREFIX.length || token.length > MAX_INTERFACE_BEARER_LENGTH || token !== token.trim() || /\s/u.test(token)) {
     return { ok: false };
   }
-  try {
-    const response = await (options.fetchImpl ?? fetch)(endpoint, {
-      method: "GET",
-      headers: {
-        accept: "application/json",
-        authorization: `Bearer ${token}`
-      },
-      redirect: "manual",
-      signal: AbortSignal.timeout(1e4)
-    });
-    if (response.status !== 200)
-      return { ok: false };
-    const claims = await readBoundedJson(response);
-    if (!isRecord(claims) || !isRecord(claims.takosumi))
-      return { ok: false };
-    const evidence = claims.takosumi;
-    const valid = claims.token_use === "interface_oauth" && boundedId(claims.sub) && claims.aud === expectedAudience && claims.scope === expectedPermission && (expectedCapsuleId !== undefined || evidence.workspace_id === expectedWorkspaceId) && (evidence.workspace_id === undefined || boundedId(evidence.workspace_id) && (expectedWorkspaceId === undefined || evidence.workspace_id === expectedWorkspaceId)) && boundedId(evidence.capsule_id) && (expectedCapsuleId === undefined || evidence.capsule_id === expectedCapsuleId) && boundedId(evidence.interface_id) && boundedId(evidence.interface_binding_id) && Number.isSafeInteger(evidence.interface_resolved_revision) && evidence.interface_resolved_revision > 0;
-    if (!valid)
-      return { ok: false };
-    return {
-      ok: true,
-      subject: claims.sub,
-      scope: claims.scope,
-      interfaceId: evidence.interface_id,
-      interfaceBindingId: evidence.interface_binding_id,
-      resolvedRevision: evidence.interface_resolved_revision
-    };
-  } catch {
+  const reply = await readUserInfo(endpoint, token, options.fetchImpl);
+  if (reply.kind === "unavailable")
+    return { ok: false, unavailable: true };
+  if (reply.kind === "refused")
     return { ok: false };
-  }
+  const claims = reply.claims;
+  if (!isRecord(claims) || !isRecord(claims.takosumi))
+    return { ok: false };
+  const evidence = claims.takosumi;
+  const valid = claims.token_use === "interface_oauth" && boundedId(claims.sub) && claims.aud === expectedAudience && claims.scope === expectedPermission && (expectedCapsuleId !== undefined || evidence.workspace_id === expectedWorkspaceId) && (evidence.workspace_id === undefined || boundedId(evidence.workspace_id) && (expectedWorkspaceId === undefined || evidence.workspace_id === expectedWorkspaceId)) && boundedId(evidence.capsule_id) && (expectedCapsuleId === undefined || evidence.capsule_id === expectedCapsuleId) && boundedId(evidence.interface_id) && boundedId(evidence.interface_binding_id) && Number.isSafeInteger(evidence.interface_resolved_revision) && evidence.interface_resolved_revision > 0;
+  if (!valid)
+    return { ok: false };
+  return {
+    ok: true,
+    subject: claims.sub,
+    scope: claims.scope,
+    interfaceId: evidence.interface_id,
+    interfaceBindingId: evidence.interface_binding_id,
+    resolvedRevision: evidence.interface_resolved_revision
+  };
 }
 
 // src/db/client.ts
@@ -5516,6 +5541,8 @@ async function authorize(request, env, interfaceUserInfoFetch) {
         bindingId: credential.interfaceBindingId
       };
     }
+    if (credential.unavailable)
+      return accountsUnavailable();
   }
   return unauthorized();
 }
@@ -5771,7 +5798,7 @@ async function handleMcp(request, env, interfaceUserInfoFetch) {
     return jsonRpcResult(body.id, {
       protocolVersion: MCP_PROTOCOL_VERSION,
       capabilities: { tools: {} },
-      serverInfo: { name: "takos-git", version: "0.8.0" }
+      serverInfo: { name: "takos-git", version: "0.8.1" }
     });
   }
   if (body.method === "notifications/initialized")
@@ -5806,6 +5833,85 @@ async function handleMcp(request, env, interfaceUserInfoFetch) {
   } catch (error) {
     return jsonRpcError(body.id, -32603, error instanceof Error ? error.message : "tool call failed");
   }
+}
+
+// src/sign-in-failure-page.ts
+var COPY2 = {
+  en: {
+    again: "Sign in again",
+    restart: {
+      title: "Sign-in didn't finish",
+      body: "It was cancelled, took too long, or was started in another browser. Sign in again to continue."
+    },
+    unconfirmed: {
+      title: "Couldn't confirm your sign-in",
+      body: "The sign-in service may be unavailable for a moment. Wait a little, then sign in again."
+    },
+    denied: {
+      title: "This sign-in wasn't accepted",
+      body: "Takos Git can't use the account you signed in with. Sign in with another account, or ask the person who manages this app."
+    }
+  },
+  ja: {
+    again: "もう一度サインイン",
+    restart: {
+      title: "サインインが完了しませんでした",
+      body: "途中で取り消されたか、時間がかかりすぎたか、別のブラウザーで始められました。もう一度サインインしてください。"
+    },
+    unconfirmed: {
+      title: "サインインを確認できませんでした",
+      body: "サインインサービスが一時的に使えない可能性があります。少し待ってから、もう一度サインインしてください。"
+    },
+    denied: {
+      title: "このサインインは受け付けられませんでした",
+      body: "サインインしたアカウントでは Takos Git を使えません。別のアカウントでサインインするか、このアプリの管理者に確認してください。"
+    }
+  }
+};
+function renderSignInFailurePage(failure, lang) {
+  const copy = COPY2[lang];
+  return `<!doctype html>
+<html lang="${lang}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${copy[failure].title} - Takos Git</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --canvas: #ffffff; --fg: #1f2328; --fg-muted: #59636e; --action: #1f883d; --focus: #0969da;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --canvas: #0d1117; --fg: #f0f6fc; --fg-muted: #9198a1; --action: #238636; --focus: #1f6feb; }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; padding: 24px;
+    display: flex; align-items: center; justify-content: center;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", "Hiragino Sans", "Noto Sans JP", sans-serif;
+    background: var(--canvas); color: var(--fg);
+  }
+  main { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 360px; text-align: center; }
+  h1, p { margin: 0; }
+  h1 { font-size: 18px; font-weight: 600; }
+  p { font-size: 14px; line-height: 1.5; color: var(--fg-muted); }
+  a {
+    display: inline-flex; align-items: center; min-height: 44px; margin-top: 6px;
+    padding: 5px 16px; border-radius: 6px; font-size: 14px; font-weight: 500;
+    background: var(--action); color: #ffffff; text-decoration: none;
+  }
+  a:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+</style>
+</head>
+<body>
+  <main>
+    <img src="/icons/takos-git.svg" alt="" width="40" height="40">
+    <h1>${copy[failure].title}</h1>
+    <p>${copy[failure].body}</p>
+    <a href="/api/auth/login">${copy.again}</a>
+  </main>
+</body>
+</html>`;
 }
 
 // src/browser-auth.ts
@@ -6129,9 +6235,9 @@ async function exchangeCode(env, code, codeVerifier, fetchImpl, requestUrl) {
   const clientSecret = configuredValue(env.OIDC_CLIENT_SECRET);
   if (clientSecret)
     body.set("client_secret", clientSecret);
-  let response;
+  let payload;
   try {
-    response = await fetchImpl(endpoint(issuer, "/oauth/token"), {
+    const response = await fetchImpl(endpoint(issuer, "/oauth/token"), {
       method: "POST",
       headers: {
         accept: "application/json",
@@ -6141,16 +6247,16 @@ async function exchangeCode(env, code, codeVerifier, fetchImpl, requestUrl) {
       redirect: "manual",
       signal: AbortSignal.timeout(OAUTH_FETCH_TIMEOUT_MS)
     });
+    if (response.status >= 500)
+      return { kind: "unavailable" };
+    if (response.status !== 200)
+      return { kind: "invalid" };
+    payload = await readBoundedJson2(response);
   } catch {
     return { kind: "unavailable" };
   }
-  if (response.status >= 500)
-    return { kind: "unavailable" };
-  if (response.status !== 200)
-    return { kind: "invalid" };
-  const payload = await readBoundedJson2(response);
   if (!payload || typeof payload !== "object")
-    return { kind: "invalid" };
+    return { kind: "unavailable" };
   const accessToken = payload.access_token;
   return typeof accessToken === "string" && accessToken.length <= MAX_ACCESS_TOKEN_LENGTH && accessToken.trim() === accessToken && !/\s/u.test(accessToken) ? { kind: "token", accessToken } : { kind: "invalid" };
 }
@@ -6158,31 +6264,20 @@ async function fetchUserInfo(env, accessToken, fetchImpl) {
   const issuer = issuerBase(env.OIDC_ISSUER_URL);
   if (!issuer)
     return { kind: "invalid" };
-  let response;
-  try {
-    response = await fetchImpl(endpoint(issuer, "/oauth/userinfo"), {
-      method: "GET",
-      headers: {
-        accept: "application/json",
-        authorization: `Bearer ${accessToken}`
-      },
-      redirect: "manual",
-      signal: AbortSignal.timeout(OAUTH_FETCH_TIMEOUT_MS)
-    });
-  } catch {
+  const reply = await readUserInfo(endpoint(issuer, "/oauth/userinfo"), accessToken, fetchImpl);
+  if (reply.kind === "unavailable")
     return { kind: "unavailable" };
-  }
-  if (response.status === 401)
-    return { kind: "unauthorized" };
-  if (response.status !== 200)
-    return { kind: "unavailable" };
-  const payload = await readBoundedJson2(response);
+  if (reply.kind === "refused")
+    return { kind: reply.status === 401 ? "unauthorized" : "invalid" };
+  const payload = reply.claims;
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    return { kind: "invalid" };
+    return { kind: "unavailable" };
   }
   const claims = payload;
   const subject = typeof claims.sub === "string" ? claims.sub.trim() : "";
-  if (subject === "" || subject.length > 512 || /\s/u.test(subject))
+  if (subject === "")
+    return { kind: "unavailable" };
+  if (subject.length > 512 || /\s/u.test(subject))
     return { kind: "invalid" };
   const workspaceIds = normalizeWorkspaceIds(claims.workspace_memberships);
   const originalWorkspaceIds = new Set(workspaceIds);
@@ -6310,7 +6405,7 @@ function unavailableBrowserSessionResponse(request) {
   return json2({
     error: "accounts_unavailable",
     message: "Accounts could not verify this session."
-  }, 503);
+  }, 503, ACCOUNTS_RETRY_AFTER);
 }
 function json2(body, status = 200, headers) {
   const responseHeaders = new Headers(headers);
@@ -6320,6 +6415,21 @@ function json2(body, status = 200, headers) {
     status,
     headers: responseHeaders
   });
+}
+function callbackFailure(request, failure, error, status) {
+  const response = json2({ error }, status, {
+    "set-cookie": clearCookie(request, STATE_COOKIE)
+  });
+  if (!request.headers.get("accept")?.includes("text/html"))
+    return response;
+  const headers = new Headers(response.headers);
+  headers.set("content-type", "text/html; charset=utf-8");
+  headers.set("content-security-policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
+  headers.set("x-content-type-options", "nosniff");
+  headers.set("x-frame-options", "DENY");
+  headers.set("referrer-policy", "no-referrer");
+  const language = request.headers.get("accept-language")?.trim() ?? "";
+  return new Response(renderSignInFailurePage(failure, /^ja\b/iu.test(language) ? "ja" : "en"), { status, headers });
 }
 function authUnavailable(env, requestUrl) {
   return json2({
@@ -6398,36 +6508,30 @@ async function handleBrowserAuth(request, env, fetchImpl = fetch) {
     const returnedState = url.searchParams.get("state");
     const code = url.searchParams.get("code");
     if (!state || !returnedState || !code || returnedState.length > MAX_STATE_LENGTH || code.length > MAX_AUTHORIZATION_CODE_LENGTH || typeof state.state !== "string" || typeof state.codeVerifier !== "string" || !await timingSafeEqual(state.state, returnedState) || state.expiresAt <= Math.floor(Date.now() / 1000)) {
-      return json2({ error: "invalid_oauth_state" }, 400, {
-        "set-cookie": clearCookie(request, STATE_COOKIE)
-      });
+      return callbackFailure(request, "restart", "invalid_oauth_state", 400);
     }
     const tokenResult = await exchangeCode(env, code, state.codeVerifier, fetchImpl, request.url);
     if (tokenResult.kind === "unavailable") {
-      return json2({ error: "accounts_unavailable" }, 503, {
-        "set-cookie": clearCookie(request, STATE_COOKIE)
-      });
+      return callbackFailure(request, "unconfirmed", "accounts_unavailable", 503);
     }
-    const accessToken = tokenResult.kind === "token" ? tokenResult.accessToken : null;
-    const userInfo = accessToken ? await fetchUserInfo(env, accessToken, fetchImpl) : null;
+    if (tokenResult.kind === "invalid") {
+      return callbackFailure(request, "unconfirmed", "invalid_userinfo", 403);
+    }
+    const userInfo = await fetchUserInfo(env, tokenResult.accessToken, fetchImpl);
+    if (userInfo.kind === "unavailable") {
+      return callbackFailure(request, "unconfirmed", "accounts_unavailable", 503);
+    }
+    if (userInfo.kind !== "user") {
+      return callbackFailure(request, "denied", "invalid_userinfo", 403);
+    }
+    const user = userInfo.user;
     const expectedWorkspaceId = configuredValue(env.APP_WORKSPACE_ID);
-    if (userInfo?.kind === "unavailable") {
-      return json2({ error: "accounts_unavailable" }, 503, {
-        "set-cookie": clearCookie(request, STATE_COOKIE)
-      });
-    }
-    const user = userInfo?.kind === "user" ? userInfo.user : null;
-    if (!user) {
-      return json2({ error: "invalid_userinfo" }, 403, {
-        "set-cookie": clearCookie(request, STATE_COOKIE)
-      });
-    }
     const session = await sealSession({
       subject: user.subject,
       name: user.name,
       email: user.email,
       workspaceIds: expectedWorkspaceId && user.workspaceIds.includes(expectedWorkspaceId) ? [expectedWorkspaceId] : [],
-      accessToken,
+      accessToken: tokenResult.accessToken,
       expiresAt: Math.floor(Date.now() / 1000) + SESSION_MAX_AGE_SECONDS
     }, env);
     if (session.length > MAX_SESSION_COOKIE_VALUE_BYTES) {
@@ -6704,6 +6808,12 @@ async function authenticate(def, input) {
     expectedCapsuleId: env.APP_CAPSULE_ID,
     ...input.interfaceUserInfoFetch ? { fetchImpl: input.interfaceUserInfoFetch } : {}
   });
+  if (!credential.ok && credential.unavailable) {
+    return {
+      ok: false,
+      response: errorResponse(503, "accounts_unavailable", "Accounts could not verify this credential.", ACCOUNTS_RETRY_AFTER)
+    };
+  }
   if (!credential.ok) {
     return {
       ok: false,
@@ -8165,6 +8275,9 @@ async function resolveIdentity(ctx, interfaceScope) {
       expectedCapsuleId: env.APP_CAPSULE_ID,
       ...ctx.interfaceUserInfoFetch ? { fetchImpl: ctx.interfaceUserInfoFetch } : {}
     });
+    if (!credential.ok && credential.unavailable) {
+      return errorResponse2(503, "accounts_unavailable", "Accounts could not verify this credential.", undefined, ACCOUNTS_RETRY_AFTER);
+    }
     if (!credential.ok) {
       return errorResponse2(401, "unauthorized", "Invalid credential.", undefined, {
         "www-authenticate": 'Bearer realm="Takos Git Hosting"'
@@ -30443,8 +30556,9 @@ async function authorizeInterfaceCredential(request, env, token, repoPath, servi
     expectedCapsuleId: env.APP_CAPSULE_ID,
     ...interfaceUserInfoFetch ? { fetchImpl: interfaceUserInfoFetch } : {}
   });
-  if (!credential.ok)
-    return unauthorized2();
+  if (!credential.ok) {
+    return credential.unavailable ? accountsUnavailable() : unauthorized2();
+  }
   if (env.DB) {
     const db = createDbClient(env.DB);
     const principal = await upsertPrincipal(db, {
