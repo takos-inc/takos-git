@@ -948,8 +948,14 @@ export function createGitWorker(
   ): Promise<void>;
 } {
   return {
-    fetch: (request, env, ctx) =>
-      fetchHandler(request, env, ctx, interfaceUserInfoFetch),
+    fetch: (request, env, ctx) => {
+      const answer = fetchHandler(request, env, ctx, interfaceUserInfoFetch);
+      // When a client disconnects, the runtime stops the work of its request, and
+      // a promise that other requests wait for, like the schema step, would never
+      // settle. This keeps the work going until the answer is ready.
+      ctx?.waitUntil(answer.then(() => {}, () => {}));
+      return answer;
+    },
     // Actions run-tick consumer (WORKFLOW_QUEUE → coordinator DO). A no-op when
     // the coordinator namespace is unbound; never touches the fetch path.
     queue: (batch, env) => handleWorkflowQueue(batch, env),

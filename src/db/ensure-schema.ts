@@ -11,6 +11,11 @@
 import { createDbClient, type D1Database } from "./client.ts";
 import { migrations } from "./migration-sql.ts";
 
+/**
+ * Shared by all requests of an isolate. The work belongs to the request that
+ * started it, so that one has to go on when its client leaves: see `fetch` in
+ * `worker.ts`.
+ */
 let pending: Promise<void> | null = null;
 
 /**

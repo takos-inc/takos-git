@@ -13,6 +13,9 @@
   fail with `concurrent ref update`.
 - Forks, upstream sync and the web pages for history, blame and comparisons read
   the bucket far less often for the same reason.
+- A client that disconnects during the first request to a new Worker instance no
+  longer makes the following requests to that instance fail. The Worker now finishes
+  a request whose client has gone, a push included.
 - Limits: 48 MiB and 100,000 objects in one push, 100,000 objects in all branches
   and tags of a repository, 32 MiB for one file. A repository also stops taking new
   objects at 200,000, which counts what force pushes and deleted branches left

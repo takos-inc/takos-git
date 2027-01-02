@@ -194,8 +194,9 @@ describe("issue webhook delivery lifecycle", () => {
     );
     expect(res.status).toBe(201);
     ctx.endInvocation();
-    // The Worker owns both the event delivery and its bounded maintenance drain.
-    expect(ctx.registered).toBe(2);
+    // The Worker owns the answer itself, the event delivery and its bounded
+    // maintenance drain.
+    expect(ctx.registered).toBe(3);
     await ctx.drain();
     expect(deliveries).toHaveLength(1);
   });

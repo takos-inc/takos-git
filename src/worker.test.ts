@@ -74,6 +74,49 @@ async function setup() {
   return { env, seeded };
 }
 
+describe("the answer to a request", () => {
+  const refs = `/git/${REPO}.git/info/refs?service=git-upload-pack`;
+
+  /** Starts a request whose first read of the bucket waits for `read`. */
+  async function start(read: Promise<void>) {
+    const { env } = await setup();
+    const bucket = env.BUCKET as MemoryBucket;
+    const [get, head] = [bucket.get.bind(bucket), bucket.head.bind(bucket)];
+    bucket.get = async (key) => { await read; return get(key); };
+    bucket.head = async (key) => { await read; return head(key); };
+    const kept: Promise<unknown>[] = [];
+    const answer = worker.fetch(req("GET", refs, { token: READ_TOKEN }), env, {
+      waitUntil: (promise) => { kept.push(promise); },
+    });
+    // Nothing else runs in the background without a database. It is held from the
+    // start, because the client may be gone at any time.
+    expect(kept).toHaveLength(1);
+    return { answer, kept: kept[0] };
+  }
+
+  test("is worked on until it is ready, with or without the client", async () => {
+    let release = () => {};
+    const { answer, kept } = await start(new Promise((resolve) => { release = resolve; }));
+    const order: string[] = [];
+    const ready = answer.then(() => order.push("answer"));
+    const done = kept.then(() => order.push("kept"));
+    await Bun.sleep(20);
+    expect(order).toEqual([]);
+    release();
+    await Promise.all([ready, done]);
+    expect(order).toEqual(["answer", "kept"]);
+    expect((await answer).status).toBe(200);
+  });
+
+  test("may fail without a second, unhandled error", async () => {
+    const failure = Promise.reject(new Error("the bucket is away"));
+    failure.catch(() => {});
+    const { answer, kept } = await start(failure);
+    await expect(answer).rejects.toThrow("the bucket is away");
+    expect(await kept).toBeUndefined();
+  });
+});
+
 describe("takos-git worker", () => {
   test("healthz needs no auth", async () => {
     const { env } = await setup();
