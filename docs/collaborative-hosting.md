@@ -26,7 +26,7 @@ Worker
   Repository lifecycle MCP (`/mcp`)
 
 Object Storage (`BUCKET`)
-  Authoritative repository-scoped Git objects and refs documents (ETag CAS)
+  Authoritative repository-scoped Git packs, objects and refs documents (ETag CAS)
   Actions logs and artifacts (`R2_ACTIONS`, when Actions is enabled)
 
 SQLite / D1 (`DB`, optional metadata plane)
@@ -39,6 +39,42 @@ Queue + Durable Objects + Container (optional self-hosted Actions)
 ```
 
 Per-repository refs documents with conditional ETag CAS writes remain the atomic boundary for `git-receive-pack`. Git objects and refs are authoritative in `BUCKET` and are not duplicated into `DB`. Cross-plane mutations (object store + metadata) use explicit retryable receipts rather than silent rollbacks. Without `DB`, Smart HTTP gracefully degrades to scope-only authorization.
+
+## Packs
+
+Everything of one repository is under `git/v3/repos/<owner>/<repo>/` in `BUCKET`:
+
+| Key | Content |
+| --- | --- |
+| `packs/<name>.pack` | A Git pack of about 4 MiB, never changed once written |
+| `packs/index` | One file with all packs, where each object is in them, and what it refers to |
+| `objects/<xx>/<rest>` | A single ("loose") object: merge commits and tags made by the service, and everything that versions up to v0.7.0 stored |
+
+- **Commit point**: A push checks the whole pack first. Then it writes the packs, adds them to the index, and last moves the refs, each with its own ETag CAS where something is replaced. Only the refs document publishes anything. A push that stops earlier leaves objects that no ref reaches; the next push does not take them for complete, and the old refs stay readable.
+- **Completeness**: A new branch or tag must be complete down to what the current refs already reach, as in Git. That an object is stored proves nothing about the objects it names.
+- **Concurrency**: The index only ever gains objects. A push that loses the race for it adds its packs to the newer index and tries again. A push that loses the race for the refs tries again if none of its own refs moved; otherwise it answers `stale ref value`.
+- **Number of packs**: With seven packs under 2 MiB, the next push merges them as a part of its own write. The merged files stay for a day, for requests that still read the older index, and a later merging push deletes them.
+- **Loose objects**: Each push moves commits, trees and up to 1,000 files that it finds loose into its packs. The loose copies are kept.
+- **Bucket operations**: Whole-object get, head, put with an ETag condition, list and delete. Ranged reads are not needed.
+
+Limits, from `src/git/limits.ts`:
+
+| What | Limit |
+| --- | --- |
+| One push | 48 MiB and 100,000 objects, 2 GiB without compression |
+| One object | 32 MiB; a push with such a file has to be smaller, 88 MiB for the pack, the file and its older version together |
+| Objects that branches and tags of one repository reach | 100,000 |
+| Objects in the index, with what force pushes and deleted branches left | 200,000 |
+
+Unreachable objects are not removed. `git clone --depth` from Takos Git is not supported.
+
+### Going back to v0.7.0
+
+v0.7.0 knows only loose objects. It does not read, change or delete `packs/`, except when somebody deletes the whole repository.
+
+- A repository that took no push and no fork after the update works as before.
+- In any other repository, `git ls-remote` works and a clone or fetch that needs a packed object ends with HTTP 500 `repository_incomplete`. Packed commits are missing from the web pages and the API. A push that builds on them is refused; branches can still be deleted.
+- After updating again, everything is readable, including what was pushed to v0.7.0 in the meantime.
 
 ## Recovery and Consistency Contracts
 

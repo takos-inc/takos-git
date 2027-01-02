@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased — Push and clone ordinary repositories
+
+- A push stores its objects in Git packs. Pushing or cloning a repository of 2,500
+  objects takes fewer than ten calls to the bucket; it took 5,000 to 12,500. What a
+  small push costs no longer depends on the length of the history.
+- `git fetch` and `git pull` send only objects that the client does not have.
+- `git push` works from a shallow clone (`git clone --depth`) when the repository
+  has the commits below it. Otherwise it is refused with Git's own message,
+  `shallow update not allowed`.
+- Pushes to different branches at the same time all succeed. One of them used to
+  fail with `concurrent ref update`.
+- Forks, upstream sync and the web pages for history, blame and comparisons read
+  the bucket far less often for the same reason.
+- Limits: 48 MiB and 100,000 objects in one push, 100,000 objects in all branches
+  and tags of a repository, 32 MiB for one file. Push a larger history in several
+  steps. A repository also stops taking new objects at 200,000, which counts what
+  force pushes and deleted branches left behind.
+- Updating: install the new version; there is nothing to configure or to migrate.
+  Repositories stay readable as they are, and each push to one moves a part of it
+  into packs.
+- Going back to v0.7.0 deletes nothing, but v0.7.0 cannot read packs. A repository
+  that took a push after the update answers a clone with an error there, and its
+  new commits are missing from the web pages. Repositories without such a push work
+  as before. Install this version again and everything is back, with what was
+  pushed in between. See "Packs" in `docs/collaborative-hosting.md`.
+
 ## v0.7.0 — Use Git from your own computer
 
 - Access tokens: a signed-in person creates a token under **Access tokens** in the

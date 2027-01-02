@@ -6,7 +6,7 @@ Repository: <https://github.com/takos-inc/takos-git>
 
 ## Architecture
 
-- **Git data plane (`BUCKET`)**: Content-addressed loose Git objects and atomic per-repository refs documents updated with ETag compare-and-swap (CAS). Fast-forward enforcement, pack/checksum/delta validation, and object closure checks run in the Worker.
+- **Git data plane (`BUCKET`)**: Git packs with one index per repository, and atomic per-repository refs documents updated with ETag compare-and-swap (CAS). Fast-forward enforcement, pack/checksum/delta validation, and object closure checks run in the Worker.
 - **Metadata plane (`DB`, optional)**: SQLite/D1 stores repository metadata, ACLs, branch protection, issues, pull requests, reviews, releases, forks, webhooks, and checks. Forward-only migrations self-apply idempotently on first use.
 - **Web UI**: Solid + Vite + Tailwind SPA embedded directly into `dist/worker.js` at build time under a strict CSP (`script-src 'self'`).
 - **MCP (`/mcp`)**: Dependency-free Streamable HTTP MCP server exposing `git_repo_list`, `git_repo_create`, `git_repo_info`, and `git_repo_delete`. Clone, commit, fetch, and push use the standard Git CLI.
