@@ -12,6 +12,8 @@ export interface ObjectStoreObjectBody {
   readonly etag: string;
   /** Present on Cloudflare R2 objects; optional for minimal compatible stores. */
   readonly size?: number;
+  /** Lets a caller that only needed the size drop the rest. */
+  readonly body?: ReadableStream | null;
   arrayBuffer(): Promise<ArrayBuffer>;
 }
 

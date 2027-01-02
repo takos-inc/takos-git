@@ -192,8 +192,11 @@ class OutBuffer {
     this.length = dst;
   }
 
+  /** Call this last: the result may be the buffer itself. */
   toUint8Array(): Uint8Array {
-    return this.data.slice(0, this.length);
+    return this.length === this.data.length
+      ? this.data
+      : this.data.slice(0, this.length);
   }
 }
 
@@ -342,10 +345,29 @@ export function inflateRawAt(
   };
 }
 
+function adler32(data: Uint8Array): number {
+  let a = 1;
+  let b = 0;
+  for (let offset = 0; offset < data.length; ) {
+    // The most bytes that cannot overflow 32 bits.
+    const end = Math.min(offset + 5552, data.length);
+    while (offset < end) {
+      a += data[offset++];
+      b += a;
+    }
+    a %= 65521;
+    b %= 65521;
+  }
+  return ((b << 16) | a) >>> 0;
+}
+
 /**
  * Inflate a zlib (RFC 1950) stream beginning at `offset` within `buf` and
  * report the total number of zlib bytes consumed (2-byte header + DEFLATE body
- * + optional 4-byte preset-dictionary id + 4-byte adler32 trailer).
+ * + 4-byte adler32 trailer).
+ *
+ * A stream that Git's own zlib would refuse is refused here too: packs keep the
+ * streams of a push and send them to every client as they are.
  */
 export function inflateZlibAt(
   buf: Uint8Array,
@@ -363,20 +385,23 @@ export function inflateZlibAt(
   if (((cmf << 8) | flg) % 31 !== 0) {
     throw new Error("inflate: zlib header checksum failed");
   }
-  let deflateStart = offset + 2;
+  if (cmf >> 4 > 7) throw new Error("inflate: invalid zlib window size");
   if (flg & 0x20) {
-    // FDICT set: a 4-byte preset dictionary id follows the header.
-    if (deflateStart + 4 > buf.length) {
-      throw new Error("inflate: truncated zlib preset dictionary id");
-    }
-    deflateStart += 4;
+    throw new Error("inflate: zlib preset dictionaries are not supported");
   }
 
-  const raw = inflateRawAt(buf, deflateStart, maxOutputBytes);
-  const headerLen = deflateStart - offset;
-  const consumed = headerLen + raw.bytesConsumed + 4; // + adler32 trailer
-  if (offset + consumed > buf.length) {
+  const raw = inflateRawAt(buf, offset + 2, maxOutputBytes);
+  const trailer = offset + 2 + raw.bytesConsumed;
+  if (trailer + 4 > buf.length) {
     throw new Error("inflate: truncated zlib adler32 trailer");
   }
-  return { output: raw.output, bytesConsumed: consumed };
+  const expected =
+    ((buf[trailer] << 24) |
+      (buf[trailer + 1] << 16) |
+      (buf[trailer + 2] << 8) |
+      buf[trailer + 3]) >>> 0;
+  if (adler32(raw.output) !== expected) {
+    throw new Error("inflate: zlib adler32 mismatch");
+  }
+  return { output: raw.output, bytesConsumed: trailer + 4 - offset };
 }

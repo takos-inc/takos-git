@@ -7,7 +7,7 @@
  * - commit: text format "tree <sha>\nparent <sha>\nauthor ...\ncommitter ...\n\n<message>"
  */
 
-import { bytesToHex, concatBytes, hexToBytes, sha1 } from "./sha1.ts";
+import { bytesToHex, concatBytes, hexToBytes, Sha1, sha1 } from "./sha1.ts";
 import type {
   GitCommit,
   GitObjectType,
@@ -116,6 +116,38 @@ export async function hashObject(
   const header = TEXT_ENCODER.encode(`${type} ${content.length}\0`);
   const full = concatBytes(header, content);
   return sha1(full);
+}
+
+/** Above this, a second copy of the object costs more than slower hashing. */
+const LARGE_OBJECT_BYTES = 4 * 1024 * 1024;
+/** Up to this, an asynchronous call costs more than the hash. */
+const SMALL_OBJECT_BYTES = 4 * 1024;
+
+/**
+ * Object ids for thousands of objects, one after the other. Web Crypto needs the
+ * header and the content in one piece, so this keeps one buffer for that.
+ */
+export class ObjectHasher {
+  #buffer: Uint8Array<ArrayBuffer> = new Uint8Array(64 * 1024);
+
+  async id(type: GitObjectType, content: Uint8Array): Promise<Uint8Array> {
+    const header = TEXT_ENCODER.encode(`${type} ${content.length}\0`);
+    if (
+      content.length <= SMALL_OBJECT_BYTES ||
+      content.length > LARGE_OBJECT_BYTES
+    ) {
+      return new Sha1().update(header).update(content).digest();
+    }
+    const length = header.length + content.length;
+    if (length > this.#buffer.length) this.#buffer = new Uint8Array(length * 2);
+    this.#buffer.set(header);
+    this.#buffer.set(content, header.length);
+    const hash = await crypto.subtle.digest(
+      "SHA-1",
+      this.#buffer.subarray(0, length),
+    );
+    return new Uint8Array(hash);
+  }
 }
 
 export async function hashBlob(content: Uint8Array): Promise<string> {
@@ -275,6 +307,82 @@ export function parseTree(content: Uint8Array): ParsedTree {
   return { entries, problem, misordered };
 }
 
+const DOT_GIT_END = new Set([0x20, 0x2e, 0x3a]); // space, dot, colon
+
+/**
+ * Report the entries of a tree that is certainly canonical, without decoding any
+ * text: a push reads every tree of its history. `visit` gets the place of each
+ * object id, submodules left out. Returns false for everything that needs a
+ * closer look, which `parseTree` then takes; it may have reported entries.
+ */
+export function scanCanonicalTree(
+  content: Uint8Array,
+  visit: (directory: boolean, content: Uint8Array, idOffset: number) => void,
+): boolean {
+  let previousStart = 0;
+  let previousEnd = 0;
+  let previousDirectory = false;
+  let offset = 0;
+  while (offset < content.length) {
+    // Modes: 40000, 100644, 100755, 120000 and 160000.
+    let mode = 0;
+    while (content[offset] !== 0x20) {
+      const digit = content[offset++] - 0x30;
+      if (!(digit >= 0 && digit <= 7) || (mode === 0 && digit === 0)) return false;
+      mode = mode * 8 + digit;
+      if (mode > 0o160000) return false;
+    }
+    const directory = mode === 0o40000;
+    if (
+      !directory && mode !== 0o100644 && mode !== 0o100755 &&
+      mode !== 0o120000 && mode !== 0o160000
+    ) return false;
+
+    const start = offset + 1;
+    let end = start;
+    for (; content[end] !== 0; end++) {
+      const byte = content[end];
+      // Past the end; or `/`, `\`, `~`, or a byte that is not ASCII.
+      if (
+        byte === undefined || byte === 0x2f || byte === 0x5c || byte === 0x7e ||
+        byte >= 0x80
+      ) return false;
+    }
+    const length = end - start;
+    if (length === 0 || end + 21 > content.length) return false;
+    if (content[start] === 0x2e) {
+      if (length === 1 || (length === 2 && content[start + 1] === 0x2e)) return false;
+      if (
+        (content[start + 1] | 0x20) === 0x67 && // g
+        (content[start + 2] | 0x20) === 0x69 && // i
+        (content[start + 3] | 0x20) === 0x74 && // t
+        (length === 4 || DOT_GIT_END.has(content[start + 4]))
+      ) return false;
+    }
+
+    if (previousEnd > 0) {
+      const previousLength = previousEnd - previousStart;
+      let i = 0;
+      while (
+        i < length && i < previousLength &&
+        content[start + i] === content[previousStart + i]
+      ) i += 1;
+      // A file and a directory of one name can stand apart, but only with names
+      // in between that begin the same.
+      if (i === length) return false;
+      const before =
+        i < previousLength ? content[previousStart + i] : previousDirectory ? 0x2f : 0;
+      if (before >= content[start + i]) return false;
+    }
+    previousStart = start;
+    previousEnd = end;
+    previousDirectory = directory;
+    if (mode !== 0o160000) visit(directory, content, end + 1);
+    offset = end + 21;
+  }
+  return true;
+}
+
 /** Entries as stored, without judging them. Serves clones of what already exists. */
 export function decodeTree(content: Uint8Array): TreeEntry[] {
   return parseTree(content).entries;
@@ -336,6 +444,19 @@ export function decodeCommit(content: Uint8Array): GitCommit {
   }
 
   return { sha: "", tree, parents, author, committer, message };
+}
+
+/** The object that an annotated tag names, or null when it names none. */
+export function annotatedTagTarget(content: Uint8Array): string | null {
+  const text = TEXT_DECODER.decode(content);
+  const separator = text.indexOf("\n\n");
+  const header = separator === -1 ? text : text.slice(0, separator);
+  for (const line of header.split("\n")) {
+    if (!line.startsWith("object ")) continue;
+    const sha = line.slice("object ".length).trim();
+    return /^[0-9a-f]{40}$/u.test(sha) ? sha : null;
+  }
+  return null;
 }
 
 function parseSignature(raw: string): GitSignature {
