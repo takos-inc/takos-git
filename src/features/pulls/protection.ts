@@ -17,7 +17,7 @@ import { getBlob, getCommitData } from "../../git/object-store.ts";
 import { repositoryObjectStore } from "../../git/repo-object-store.ts";
 import { getEntryAtPath } from "../../git/tree-ops.ts";
 import type { ObjectStoreBinding } from "../../git/types.ts";
-import { matchBranchPattern } from "../repos/branch-pattern.ts";
+import { globMatch } from "../../glob-match.ts";
 
 interface ProtectionRuleRow {
   pattern: string;
@@ -79,7 +79,7 @@ export async function evaluateMergeProtection(
     return { ok: false, code: "protection_unreadable", message: "Branch protection could not be evaluated." };
   }
 
-  const matching = rules.filter((rule) => matchBranchPattern(rule.pattern, baseRef));
+  const matching = rules.filter((rule) => globMatch(rule.pattern, baseRef));
   if (matching.length === 0) return { ok: true };
 
   const needReviews = matching.some(
@@ -431,27 +431,8 @@ function codeOwnerGlob(pattern: string, path: string): boolean {
   let normalized = pattern.replace(/^\/+/u, "");
   if (normalized.endsWith("/")) normalized += "**";
   const basenameOnly = !normalized.includes("/");
-  let source = "";
-  for (let index = 0; index < normalized.length; index += 1) {
-    const char = normalized[index];
-    if (char === "*" && normalized[index + 1] === "*") {
-      if (normalized[index + 2] === "/") {
-        source += "(?:.*/)?";
-        index += 2;
-      } else {
-        source += ".*";
-        index += 1;
-      }
-    } else if (char === "*") {
-      source += "[^/]*";
-    } else if (char === "?") {
-      source += "[^/]";
-    } else {
-      source += char.replace(/[.+^${}()|[\]\\]/gu, "\\$&");
-    }
-  }
   const candidate = basenameOnly ? (path.split("/").pop() ?? path) : path;
-  return new RegExp(`^${source}$`, "u").test(candidate);
+  return globMatch(normalized, candidate, { optionalDirectories: true });
 }
 
 function ownersForPath(

@@ -14,7 +14,7 @@
  */
 
 import { chunkForD1In, type DbClient } from "../db/index.ts";
-import { matchBranchPattern } from "../features/repos/branch-pattern.ts";
+import { globMatch } from "../glob-match.ts";
 import {
   ACTION_REQUIRED_ROLE,
   ACTION_REQUIRED_SCOPE,
@@ -297,7 +297,7 @@ async function checkBranchProtection(
   let everyRuleAllowsForcePush = true;
   const deleting = update?.newSha === "0".repeat(40);
   for (const rule of rules) {
-    if (!matchBranchPattern(rule.pattern, branch)) continue;
+    if (!globMatch(rule.pattern, branch)) continue;
     const adminBypass =
       rule.enforce_admins === 0 && roleAtLeast(role, "maintainer");
     if (adminBypass) continue;

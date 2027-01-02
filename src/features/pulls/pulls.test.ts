@@ -891,6 +891,59 @@ describe("pulls: branch protection at merge", () => {
     expect(merged.status).toBe(200);
   });
 
+  test("CODEOWNERS patterns with many wildcards are evaluated at once and keep their meaning", async () => {
+    const fx = await setupRepo();
+    const bucket = fx.handle.env.BUCKET as ObjectStoreBinding;
+    const objects = repositoryObjectStore(bucket, fx.repo);
+    const base = await addCommit(
+      objects,
+      fx.c0,
+      [{
+        path: ".github/CODEOWNERS",
+        // The last line never matches; a backtracking expression needs about a
+        // minute to find that out.
+        content: `/docs/**/*.md @sub-carol\n${"a*".repeat(14)}b @sub-bob\n`,
+      }],
+      "owners\n",
+    );
+    await setBranch(bucket, fx.repo, "main", base);
+    const name = `${"a".repeat(40)}c`;
+    const merge = async (branch: string, path: string) => {
+      await setBranch(bucket, fx.repo, branch, await addCommit(objects, base, [{ path, content: "x\n" }], "change\n"));
+      const created = await dispatch(
+        fx.reg,
+        jsonRequest("POST", "/api/v1/repos/alice/web/pulls", { title: branch, head: branch, base: "main" }, "taksrv_alice_w"),
+        fx.handle.env,
+      );
+      const { pull_request: pull } = (await created.json()) as { pull_request: { number: number } };
+      const started = performance.now();
+      const response = await dispatch(
+        fx.reg,
+        jsonRequest("POST", `/api/v1/repos/alice/web/pulls/${pull.number}/merge`, { merge_method: "merge" }, "taksrv_alice_w"),
+        fx.handle.env,
+      );
+      expect(performance.now() - started).toBeLessThan(3_000);
+      return response;
+    };
+    const repoId = (await fx.handle.db.queryOne<{ id: string }>(
+      `SELECT id FROM repositories WHERE storage_key = 'alice/web'`,
+    ))!.id;
+    const now = fx.handle.db.now();
+    await fx.handle.db.run(
+      `INSERT INTO branch_protection_rules
+         (id, repo_id, pattern, require_code_owner, enforce_admins, created_at, updated_at)
+       VALUES (?, ?, 'main', 1, 1, ?, ?)`,
+      [fx.handle.db.id(), repoId, now, now],
+    );
+    // `**/` stands for zero or more directories.
+    for (const [branch, path] of [["top", "docs/index.md"], ["deep", "docs/a/b/index.md"]] as const) {
+      const blocked = await merge(branch, path);
+      expect(blocked.status).toBe(403);
+      expect(((await blocked.json()) as { error: { code: string } }).error.code).toBe("code_owner_review_required");
+    }
+    expect((await merge("unowned", `docs/${name}`)).status).toBe(200);
+  });
+
   test("require_code_owner ignores teams without writer+ access to the repository", async () => {
     const fx = await setupRepo({ bobWriter: true });
     const objects = repositoryObjectStore(fx.handle.env.BUCKET as ObjectStoreBinding, fx.repo);

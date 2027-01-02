@@ -278,4 +278,35 @@ describe("checkBranchProtection enforcement (via authorizeRepo)", () => {
     });
     expect(denied).toMatchObject({ allow: false, reason: "protected_ref" });
   });
+
+  test("a glob pattern protects every branch it covers, whatever characters the name has", async () => {
+    const { db, repo, alice } = await setup();
+    const isProtected = async (pattern: string, ref: string) => {
+      await db.run(`DELETE FROM branch_protection_rules WHERE repo_id = ?`, [repo.id]);
+      await seedRule(db, repo.id, { pattern, required_reviews: 1, enforce_admins: 1 });
+      const decision = await authorizeRepo(db, browserCtx(alice), "alice", "web", "contents.write", { ref });
+      return !decision.allow;
+    };
+    // `?` takes one character, also one outside the Basic Multilingual Plane.
+    expect(await isProtected("v?", "v\u{1F680}")).toBe(true);
+    expect(await isProtected("v??", "v\u{1F680}")).toBe(false);
+    // A Git branch name may contain U+2028; `**` has to cover it too.
+    expect(await isProtected("release/**", "release/1\u20280")).toBe(true);
+    expect(await isProtected("release/**", "hotfix/1\u20280")).toBe(false);
+  });
+
+  test("a rule with many wildcards is evaluated at once", async () => {
+    const { db, repo, alice } = await setup();
+    // A backtracking expression needs about a minute for this pair.
+    await seedRule(db, repo.id, { pattern: `${"a*".repeat(14)}b`, required_reviews: 1, enforce_admins: 1 });
+    const started = performance.now();
+    const ok = await authorizeRepo(db, browserCtx(alice), "alice", "web", "contents.write", {
+      ref: `${"a".repeat(40)}c`,
+    });
+    expect(performance.now() - started).toBeLessThan(3_000);
+    expect(ok).toMatchObject({ allow: true });
+    expect(await authorizeRepo(db, browserCtx(alice), "alice", "web", "contents.write", {
+      ref: `${"a".repeat(40)}b`,
+    })).toMatchObject({ allow: false, reason: "protected_ref" });
+  });
 });

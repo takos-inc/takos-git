@@ -53,9 +53,6 @@ export type {
 export { parseWorkflow } from "./parser/workflow.ts";
 export { validateWorkflow, type ValidationResult } from "./parser/validator.ts";
 
-// 共有ユーティリティ（公開）
-export { globMatch } from "./glob-match.ts";
-
 // プランナー API（公開）
 //
 // in-process な実行レイヤは提供せず、dependency / matrix 展開を踏まえた

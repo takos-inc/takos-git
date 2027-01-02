@@ -6,16 +6,12 @@
  * DB/queue coupling. Pure over the engine `Workflow` model + `globMatch`.
  *
  * SECURITY (ReDoS): branch/path globs come from attacker-controlled
- * `.github/workflows/*.yml`; matching goes through the linear-time `globMatch`
- * (never a backtracking RegExp).
+ * `.github/workflows/*.yml`; matching goes through the shared
+ * `globMatch` (never a backtracking RegExp).
  */
 
-import {
-  type BranchFilter,
-  globMatch,
-  type Workflow,
-  type WorkflowTrigger,
-} from "./engine/index.ts";
+import { globMatch } from "../../glob-match.ts";
+import type { BranchFilter, Workflow, WorkflowTrigger } from "./engine/index.ts";
 
 /**
  * Resolve a trigger's config for `eventName`:
