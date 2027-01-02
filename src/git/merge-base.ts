@@ -1,11 +1,11 @@
 /**
- * Commit-graph ancestry over the R2 loose-object store.
+ * Commit-graph ancestry over a repository's object store.
  *
  * Ported from the takos worker's `commit-index.ts`
  * (`findMergeBase`/`isAncestor`/`countCommitsBetween`/`countCommitsTo`), but
  * rewritten R2-only: the `dbBinding`+`repoId` params and the `getCommit` D1
- * indirection are dropped — commits are read straight from the repo-scoped
- * object store via `getCommitData`, exactly as `reachability.ts` already does.
+ * indirection are dropped — parents come from the repo-scoped object store, for
+ * packed commits out of the pack index without reading the commit.
  *
  * The object store handed in is expected to be the per-repo scoped store
  * (`repositoryObjectStore(bucket, repo)`), so a bare SHA can only ever resolve
@@ -14,7 +14,7 @@
  */
 
 import type { ObjectStoreBinding } from "./types.ts";
-import { getCommitData } from "./object-store.ts";
+import { getCommitParents } from "./object-store.ts";
 
 /** Hard ceiling on commits visited by a single walk, guarding runaway graphs. */
 const DEFAULT_MAX_WALK = 100_000;
@@ -44,9 +44,7 @@ export async function isAncestor(
     visited.add(sha);
     if (visited.size > maxWalk) throw new Error("commit graph too large");
     if (sha === ancestorSha) return true;
-    const commit = await getCommitData(store, sha);
-    if (!commit) continue;
-    for (const parent of commit.parents) {
+    for (const parent of (await getCommitParents(store, sha)) ?? []) {
       if (!visited.has(parent)) queue.push(parent);
     }
   }
@@ -73,8 +71,7 @@ export async function findMergeBase(
     if (ancestorsA.has(sha)) continue;
     ancestorsA.add(sha);
     if (ancestorsA.size > maxWalk) throw new Error("commit graph too large");
-    const commit = await getCommitData(store, sha);
-    if (commit) for (const parent of commit.parents) queueA.push(parent);
+    queueA.push(...((await getCommitParents(store, sha)) ?? []));
   }
 
   const visitedB = new Set<string>();
@@ -85,8 +82,7 @@ export async function findMergeBase(
     visitedB.add(sha);
     if (visitedB.size > maxWalk) throw new Error("commit graph too large");
     if (ancestorsA.has(sha)) return sha;
-    const commit = await getCommitData(store, sha);
-    if (commit) for (const parent of commit.parents) queueB.push(parent);
+    queueB.push(...((await getCommitParents(store, sha)) ?? []));
   }
 
   return null;
@@ -108,8 +104,7 @@ async function countCommitsTo(
     visited.add(sha);
     if (visited.size > maxWalk) throw new Error("commit graph too large");
     count++;
-    const commit = await getCommitData(store, sha);
-    if (commit) for (const parent of commit.parents) queue.push(parent);
+    queue.push(...((await getCommitParents(store, sha)) ?? []));
   }
   return count;
 }
@@ -163,9 +158,7 @@ export async function commitReachableFromTips(
     visited.add(sha);
     if (visited.size > maxWalk) throw new Error("commit graph too large");
     if (sha === targetSha) return true;
-    const commit = await getCommitData(store, sha);
-    if (!commit) continue;
-    for (const parent of commit.parents) {
+    for (const parent of (await getCommitParents(store, sha)) ?? []) {
       if (!visited.has(parent)) queue.push(parent);
     }
   }

@@ -7,21 +7,11 @@
  */
 
 import type { ObjectStoreBinding } from "./git/types.ts";
-import {
-  getCommitData,
-  getObject,
-  objectExists,
-  putObject,
-} from "./git/object-store.ts";
-import {
-  assertCanonicalTree,
-  decodeStoredTree,
-  decodeTree,
-  MalformedTreeError,
-} from "./git/object.ts";
-import type { TreeEntry } from "./git/git-objects.ts";
-import { readPack } from "./git/pack-reader.ts";
-import { writePackFromShas } from "./git/pack.ts";
+import { looseObjectExists } from "./git/object-store.ts";
+import { removeUnusedPacks } from "./git/pack-writer.ts";
+import { pause, type RepositoryObjectStore } from "./git/packed-objects.ts";
+import { packToSend } from "./git/send-pack.ts";
+import { storePush } from "./git/store-push.ts";
 import { parsePktLines, PKT_FLUSH, pktLineString } from "./git/pack-common.ts";
 import { concatBytes } from "./git/sha1.ts";
 import {
@@ -31,11 +21,9 @@ import {
   writeRepoRefs,
   type RefsDoc,
 } from "./git/refs-store.ts";
-import { collectReachableObjects } from "./git/reachability.ts";
 import { repositoryObjectStore } from "./git/repo-object-store.ts";
 import {
   GitResourceLimitError,
-  MAX_REACHABLE_OBJECTS,
   MAX_RECEIVE_PACK_REQUEST_BYTES,
   MAX_UPLOAD_PACK_REQUEST_BYTES,
 } from "./git/limits.ts";
@@ -57,7 +45,10 @@ const MAX_REF_COMMANDS = 128;
  * commits first and give up after 256 misses, so a larger lookup finds nothing.
  */
 const MAX_NEGOTIATED_HAVES = 256;
-const HAVE_LOOKUP_BATCH = 32;
+const HAVE_LOOKUP_BATCH = 16;
+/** A longer pack is sent while it is read. */
+const MAX_COLLECTED_PACK_BYTES = 16 * 1024 * 1024;
+const MAX_REF_UPDATE_ATTEMPTS = 10;
 
 export type GitService = "git-upload-pack" | "git-receive-pack";
 
@@ -109,7 +100,12 @@ async function advertisedRefs(
 function buildUploadAdvertisement(refs: AdvertisedRefs): Uint8Array {
   // Stateless HTTP negotiation needs the detailed ACK form: it tells the client
   // which commits to repeat in its next request.
-  const capParts = ["multi_ack_detailed", "object-format=sha1", AGENT];
+  const capParts = [
+    "multi_ack_detailed",
+    "thin-pack",
+    "object-format=sha1",
+    AGENT,
+  ];
   if (refs.headSymref) capParts.unshift(`symref=HEAD:${refs.headSymref}`);
   const caps = capParts.join(" ");
   const parts: Uint8Array[] = [
@@ -152,10 +148,12 @@ function parseUploadPackRequest(body: Uint8Array): {
   wants: string[];
   haves: string[];
   done: boolean;
+  thin: boolean;
 } {
   const wants: string[] = [];
   const haves: string[] = [];
   let done = false;
+  let thin = false;
   const decoder = new TextDecoder();
   for (const line of parsePktLines(body)) {
     if (!line.payload) continue;
@@ -163,6 +161,8 @@ function parseUploadPackRequest(body: Uint8Array): {
     if (text.startsWith("want ")) {
       const sha = text.slice(5, 45);
       if (OID.test(sha)) wants.push(sha);
+      // Capabilities follow the first want.
+      thin ||= text.slice(46).split(" ").includes("thin-pack");
     } else if (text.startsWith("have ")) {
       const sha = text.slice(5, 45);
       if (OID.test(sha)) haves.push(sha);
@@ -170,28 +170,35 @@ function parseUploadPackRequest(body: Uint8Array): {
       done = true;
     }
   }
-  return { wants, haves, done };
+  return { wants, haves, done, thin };
 }
 
 /** The client's commits that this repository also has, in the order sent. */
 async function commonCommits(
-  objectStore: ObjectStoreBinding,
+  objectStore: RepositoryObjectStore,
   haves: readonly string[],
 ): Promise<string[]> {
+  const index = await objectStore.packs.index();
   const candidates = [...new Set(haves)].slice(0, MAX_NEGOTIATED_HAVES);
-  const common: string[] = [];
-  for (let start = 0; start < candidates.length; start += HAVE_LOOKUP_BATCH) {
-    const batch = candidates.slice(start, start + HAVE_LOOKUP_BATCH);
-    const present = await Promise.all(
-      batch.map((sha) => objectExists(objectStore, sha)),
+  const present = new Set(
+    candidates.filter((sha) => index.isStored(index.ordinal(sha))),
+  );
+  // Only the newest commits can still be loose where there are packs.
+  const unpacked = candidates.filter((sha) => !present.has(sha));
+  const lookups =
+    index.packs.length > 0 ? unpacked.slice(0, HAVE_LOOKUP_BATCH) : unpacked;
+  for (let start = 0; start < lookups.length; start += HAVE_LOOKUP_BATCH) {
+    await Promise.all(
+      lookups.slice(start, start + HAVE_LOOKUP_BATCH).map(async (sha) => {
+        if (await looseObjectExists(objectStore, sha)) present.add(sha);
+      }),
     );
-    common.push(...batch.filter((_, index) => present[index]));
   }
-  return common;
+  return candidates.filter((sha) => present.has(sha));
 }
 
-function uploadPackResult(body: Uint8Array): Response {
-  return new Response(bytesToBody(body), {
+function uploadPackResult(body: Uint8Array | ReadableStream): Response {
+  return new Response(body instanceof Uint8Array ? bytesToBody(body) : body, {
     status: 200,
     headers: {
       "content-type": "application/x-git-upload-pack-result",
@@ -234,7 +241,7 @@ export async function handleUploadPack(
   } catch {
     return json({ error: "invalid_upload_pack_request" }, 400);
   }
-  const { wants, haves, done } = parsed;
+  const { wants, haves, done, thin } = parsed;
   if (wants.length === 0) return json({ error: "no_wants" }, 400);
 
   // Every want must be a tip advertised by this repository. The object store
@@ -256,28 +263,38 @@ export async function handleUploadPack(
     );
   }
 
-  let pack: Uint8Array;
+  const last = common.at(-1);
+  const collected = [pktLineString(last ? `ACK ${last}\n` : "NAK\n")];
+  let chunks: AsyncGenerator<Uint8Array>;
   try {
-    const shas = await collectReachableObjects(
-      objectStore,
-      wants,
-      new Set(haves),
-    );
-    const written = await writePackFromShas(objectStore, shas);
-    if (written.missing.length > 0) {
-      return json({ error: "repository_incomplete" }, 500);
+    chunks = await packToSend(objectStore, wants, common, thin);
+    // An ordinary answer is complete before it starts, so a failure is an error
+    // status and not a broken connection.
+    for (let bytes = 0; bytes <= MAX_COLLECTED_PACK_BYTES; ) {
+      const { done, value } = await chunks.next();
+      if (done) return uploadPackResult(concatBytes(...collected));
+      collected.push(value);
+      bytes += value.byteLength;
     }
-    pack = written.pack;
   } catch (error) {
     if (error instanceof GitResourceLimitError) {
       return json({ error: "upload_pack_limit_exceeded" }, 413);
     }
     return json({ error: "repository_incomplete" }, 500);
   }
-
-  const last = common.at(-1);
   return uploadPackResult(
-    concatBytes(pktLineString(last ? `ACK ${last}\n` : "NAK\n"), pack),
+    new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const ready = collected.shift();
+        if (ready) return controller.enqueue(ready);
+        const { done, value } = await chunks.next();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      },
+      async cancel() {
+        await chunks.return(undefined);
+      },
+    }),
   );
 }
 
@@ -297,12 +314,15 @@ export type AppliedRefUpdate = RefCommand;
 interface ReceiveRequest {
   readonly commands: readonly RefCommand[];
   readonly capabilities: ReadonlySet<string>;
+  /** Commits that the client has without their parents. */
+  readonly shallow: ReadonlySet<string>;
   readonly pack: Uint8Array;
 }
 
 function parseReceiveRequest(body: Uint8Array): ReceiveRequest {
   const decoder = new TextDecoder();
   const commands: RefCommand[] = [];
+  const shallow = new Set<string>();
   let capabilities: ReadonlySet<string> = new Set();
   let offset = 0;
 
@@ -325,6 +345,14 @@ function parseReceiveRequest(body: Uint8Array): ReceiveRequest {
     let line = decoder.decode(body.subarray(offset + 4, offset + length));
     offset += length;
     if (line.endsWith("\n")) line = line.slice(0, -1);
+
+    // A shallow clone lists where its history ends before the commands.
+    if (commands.length === 0 && line.startsWith("shallow ")) {
+      const sha = line.slice("shallow ".length);
+      if (!OID.test(sha)) throw new Error("malformed shallow line");
+      shallow.add(sha);
+      continue;
+    }
 
     const nul = line.indexOf("\0");
     if (commands.length === 0 && nul !== -1) {
@@ -352,7 +380,7 @@ function parseReceiveRequest(body: Uint8Array): ReceiveRequest {
   }
 
   if (commands.length === 0) throw new Error("no ref commands");
-  return { commands, capabilities, pack: body.subarray(offset) };
+  return { commands, capabilities, shallow, pack: body.subarray(offset) };
 }
 
 function receiveResponse(
@@ -396,83 +424,12 @@ function unpackFailure(message: string): Response {
   );
 }
 
-async function isAncestor(
-  bucket: ObjectStoreBinding,
-  ancestor: string,
-  descendant: string,
-): Promise<boolean> {
-  const queue = [descendant];
-  const visited = new Set<string>();
-  while (queue.length > 0) {
-    const sha = queue.pop() as string;
-    if (sha === ancestor) return true;
-    if (visited.has(sha)) continue;
-    visited.add(sha);
-    if (visited.size > MAX_REACHABLE_OBJECTS)
-      throw new Error("commit graph too large");
-    const commit = await getCommitData(bucket, sha);
-    if (!commit) return false;
-    queue.push(...commit.parents);
-  }
-  return false;
-}
-
-async function validateTreeClosure(
-  bucket: ObjectStoreBinding,
-  root: string,
-  visited: Set<string>,
-  isPublished: (sha: string) => Promise<boolean>,
-): Promise<void> {
-  const queue = [root];
-  while (queue.length > 0) {
-    const sha = queue.pop() as string;
-    if (visited.has(sha)) continue;
-    visited.add(sha);
-    if (visited.size > MAX_REACHABLE_OBJECTS)
-      throw new Error("object graph too large");
-    const tree = await getObject(bucket, sha);
-    if (tree?.type !== "tree") throw new Error("missing or invalid tree object");
-    let entries: TreeEntry[];
-    try {
-      entries = decodeStoredTree(tree.content);
-    } catch (error) {
-      // History that earlier versions accepted must not block every later push.
-      if (!(error instanceof MalformedTreeError) || !(await isPublished(sha))) {
-        throw error;
-      }
-      entries = decodeTree(tree.content);
-    }
-    for (const entry of entries) {
-      if (entry.mode === "160000") continue;
-      if (entry.mode === "040000" || entry.mode === "40000") {
-        queue.push(entry.sha);
-      } else if (!(await objectExists(bucket, entry.sha))) {
-        throw new Error("missing tree entry object");
-      }
-    }
-  }
-}
-
-async function validateCommitClosure(
-  bucket: ObjectStoreBinding,
-  root: string,
-  isPublished: (sha: string) => Promise<boolean>,
-): Promise<void> {
-  const commits = [root];
-  const visitedCommits = new Set<string>();
-  const visitedTrees = new Set<string>();
-  while (commits.length > 0) {
-    const sha = commits.pop() as string;
-    if (visitedCommits.has(sha)) continue;
-    visitedCommits.add(sha);
-    if (visitedCommits.size > MAX_REACHABLE_OBJECTS) {
-      throw new Error("commit graph too large");
-    }
-    const commit = await getCommitData(bucket, sha);
-    if (!commit) throw new Error("branch target is not a valid commit");
-    await validateTreeClosure(bucket, commit.tree, visitedTrees, isPublished);
-    commits.push(...commit.parents);
-  }
+/** Whether a ref moved since the client saw it. */
+function isStale(doc: RefsDoc, commands: readonly RefCommand[]): boolean {
+  const refs = new Map(doc.refs.map((ref) => [ref.name, ref.sha]));
+  return commands.some(
+    (command) => (refs.get(command.name) ?? ZERO_OID) !== command.oldSha,
+  );
 }
 
 function nextRefsDoc(
@@ -555,17 +512,13 @@ export async function handleReceivePack(
       "report-status capability required",
     );
   }
-  const snapshot = await readRepoRefsSnapshot(bucket, repo);
+  let snapshot = await readRepoRefsSnapshot(bucket, repo);
   if (!snapshot)
     return receiveResponse(receive.commands, "repository not found");
-  const current = snapshot.doc;
-  const currentRefs = new Map(current.refs.map((ref) => [ref.name, ref.sha]));
   // delete-refs advertises server support; clients do not echo it. Deletions
   // still pass the same old-SHA, per-ref authorization and atomic refs CAS.
-  for (const command of receive.commands) {
-    if ((currentRefs.get(command.name) ?? ZERO_OID) !== command.oldSha) {
-      return receiveResponse(receive.commands, "stale ref value");
-    }
+  if (isStale(snapshot.doc, receive.commands)) {
+    return receiveResponse(receive.commands, "stale ref value");
   }
 
   // Per-ref authorization (branch protection) BEFORE any object write or the R2
@@ -601,74 +554,27 @@ export async function handleReceivePack(
     }
   }
 
-  // Computed only when a malformed tree is met: what the current refs reach.
-  let published: Promise<ReadonlySet<string>> | undefined;
-  const isPublished = async (sha: string): Promise<boolean> => {
-    published ??= collectReachableObjects(
-      objectStore,
-      [...currentRefs.values()],
-      new Set(),
-    ).then((shas) => new Set(shas));
-    return (await published).has(sha);
-  };
-
-  const validatedTagObjects = new Set<string>();
-  let remainingTagObjects = MAX_REACHABLE_OBJECTS;
+  const changes = receive.commands.filter(({ newSha }) => newSha !== ZERO_OID);
+  let packsMerged = false;
   try {
-    if (receive.pack.length > 0) {
-      if (
-        receive.pack.length < 4 ||
-        new TextDecoder().decode(receive.pack.subarray(0, 4)) !== "PACK"
-      ) {
-        throw new Error("missing PACK payload");
-      }
-      const objects = await readPack(receive.pack, {
-        resolveExternalBase: async (sha) =>
-          (await getObject(objectStore, sha))?.content ?? null,
-      });
-      for (const object of objects) {
-        if (object.type !== "tree") continue;
-        try {
-          assertCanonicalTree(object.content);
-        } catch (error) {
-          // A tree stored earlier may be sent again; the closure check decides.
-          if (!(await objectExists(objectStore, object.sha))) throw error;
-        }
-      }
-      for (const object of objects) {
-        const storedSha = await putObject(
-          objectStore,
-          object.type,
-          object.content,
-        );
-        if (storedSha !== object.sha) throw new Error("object id mismatch");
-      }
+    if (
+      receive.pack.length > 0 &&
+      new TextDecoder().decode(receive.pack.subarray(0, 4)) !== "PACK"
+    ) {
+      throw new Error("missing PACK payload");
     }
-
-    for (const command of receive.commands) {
-      if (command.newSha === ZERO_OID) continue;
-      if (!(await objectExists(objectStore, command.newSha))) {
-        throw new Error("new ref target is missing");
-      }
-      if (command.name.startsWith("refs/heads/")) {
-        await validateCommitClosure(objectStore, command.newSha, isPublished);
-        if (
-          command.oldSha !== ZERO_OID &&
-          !(await isAncestor(objectStore, command.oldSha, command.newSha)) &&
-          !forceAllowed.has(command.name)
-        ) {
-          throw new Error("non-fast-forward branch update");
-        }
-      } else if (command.name.startsWith("refs/tags/")) {
-        const reachable = await collectReachableObjects(
-          objectStore,
-          [command.newSha],
-          validatedTagObjects,
-          { maxObjects: remainingTagObjects },
-        );
-        remainingTagObjects -= reachable.length;
-        for (const sha of reachable) validatedTagObjects.add(sha);
-      }
+    if (changes.length > 0) {
+      packsMerged = await storePush(objectStore, {
+        pack: receive.pack,
+        refs: changes.map(({ name, oldSha, newSha }) => ({
+          name,
+          oldId: oldSha === ZERO_OID ? null : oldSha,
+          newId: newSha,
+          mayRewrite: forceAllowed.has(name),
+        })),
+        shallow: receive.shallow,
+        currentTips: snapshot.doc.refs.map((ref) => ref.sha),
+      });
     }
   } catch (error) {
     return receiveResponse(
@@ -677,14 +583,32 @@ export async function handleReceivePack(
     );
   }
 
-  const written = await writeRepoRefs(
-    bucket,
-    repo,
-    nextRefsDoc(current, receive.commands),
-    snapshot.etag,
-  );
-  if (!written) {
-    return receiveResponse(receive.commands, "concurrent ref update");
+  for (let attempt = 1; ; attempt++) {
+    const written = await writeRepoRefs(
+      bucket,
+      repo,
+      nextRefsDoc(snapshot.doc, receive.commands),
+      snapshot.etag,
+    );
+    if (written) break;
+    // Somebody moved another ref. A repository never loses objects, so the new tips
+    // are as complete as they were and only the refs need another look. A push
+    // that only deletes is not repeated: the person should see what changed.
+    if (changes.length === 0 || attempt === MAX_REF_UPDATE_ATTEMPTS) {
+      return receiveResponse(receive.commands, "concurrent ref update");
+    }
+    await pause(attempt);
+    snapshot = await readRepoRefsSnapshot(bucket, repo);
+    if (!snapshot) {
+      return receiveResponse(receive.commands, "repository not found");
+    }
+    if (snapshot.doc.refs.length === 0) {
+      // It may be a new repository of the same name, without these objects.
+      return receiveResponse(receive.commands, "concurrent ref update");
+    }
+    if (isStale(snapshot.doc, receive.commands)) {
+      return receiveResponse(receive.commands, "stale ref value");
+    }
   }
   if (hooks?.onApplied) {
     // Best-effort: workflow discovery must never break a committed push.
@@ -693,6 +617,10 @@ export async function handleReceivePack(
     } catch {
       // swallow — refs already advanced authoritatively in R2.
     }
+  }
+  if (packsMerged) {
+    // The push is done; a later one can repeat this.
+    await removeUnusedPacks(objectStore).catch(() => undefined);
   }
   return receiveResponse(receive.commands);
 }

@@ -1,11 +1,9 @@
 /**
  * Git packfile **reader** (format v2).
  *
- * Parses a packfile received from a remote git server (external-repo import),
- * inflating each entry and resolving OFS_DELTA / REF_DELTA objects — including
- * delta-on-delta chains and thin packs whose delta bases live outside the pack
- * (resolved through `opts.resolveExternalBase`). Output is the fully
- * materialized object list with git object ids.
+ * Parses a packfile received from a Git client, inflating each entry and
+ * restoring OFS_DELTA / REF_DELTA objects — including delta-on-delta chains and
+ * thin packs whose delta bases live outside the pack.
  *
  * This module is deliberately self-contained: it keeps its own copy of the pack
  * object-type numbers rather than importing `pack-common.ts`, so it can be read
@@ -14,16 +12,20 @@
  */
 
 import type { GitObjectType } from "./git-objects.ts";
-import { hashObject } from "./object.ts";
+import { ByteCache } from "./byte-cache.ts";
+import { hashObject, ObjectHasher } from "./object.ts";
 import { inflateZlibAt } from "./inflate-raw.ts";
 import {
   GitResourceLimitError,
   MAX_DELTA_DEPTH,
+  MAX_GIT_COMPRESSED_OBJECT_BYTES,
   MAX_GIT_OBJECT_BYTES,
   MAX_PACK_BYTES,
-  MAX_PACK_INFLATED_BYTES,
   MAX_PACK_OBJECTS,
+  MAX_PACK_RESTORED_BYTES,
+  MAX_PACK_WORKING_BYTES,
   MAX_TAG_OBJECT_BYTES,
+  PACK_READER_CACHE_BYTES,
 } from "./limits.ts";
 import { bytesToHex, sha1 } from "./sha1.ts";
 
@@ -62,37 +64,12 @@ export interface ReadPackOptions {
   resolveExternalBase?: (sha: string) => Promise<Uint8Array | null>;
 }
 
-/** A raw entry as parsed in the first pass, before delta resolution. */
-interface PackEntry {
-  readonly start: number;
-  readonly typeNum: number;
-  /** Inflated payload: object content for base objects, delta stream for deltas. */
-  readonly payload: Uint8Array;
-  /** For OFS_DELTA: absolute pack offset of the base object. */
-  readonly baseOffset: number;
-  /** For REF_DELTA: 40-char hex sha of the base object. */
-  readonly baseSha: string;
-}
-
-interface ResolvedObject {
-  readonly type: GitObjectType;
-  readonly content: Uint8Array;
-}
-
-function bytesToHexLocal(bytes: Uint8Array): string {
-  let out = "";
-  for (let i = 0; i < bytes.length; i++) {
-    out += bytes[i].toString(16).padStart(2, "0");
-  }
-  return out;
-}
-
 /**
  * Read the packfile object header at `offset`: a 3-bit type plus a base-128
  * size varint whose first byte carries the low 4 size bits. Size uses
  * multiplication (not `<<`) so it stays exact past 2^31 for large objects.
  */
-function readObjectHeader(
+export function readObjectHeader(
   pack: Uint8Array,
   offset: number,
 ): { typeNum: number; size: number; next: number } {
@@ -212,8 +189,14 @@ export function applyDelta(
       if (outPos + copySize > targetSize) {
         throw new Error("delta: copy overflows target");
       }
-      out.set(base.subarray(copyOffset, copyOffset + copySize), outPos);
-      outPos += copySize;
+      if (copySize > 256) {
+        out.set(base.subarray(copyOffset, copyOffset + copySize), outPos);
+        outPos += copySize;
+      } else {
+        for (const end = copyOffset + copySize; copyOffset < end; ) {
+          out[outPos++] = base[copyOffset++];
+        }
+      }
     } else if (op !== 0) {
       // Insert `op` literal bytes.
       if (p + op > delta.length) throw new Error("delta: truncated insert op");
@@ -252,257 +235,367 @@ function validateHeader(pack: Uint8Array): number {
   return view.getUint32(8, false);
 }
 
-/**
- * Determine the git object type of an external base by matching its content
- * against the requested sha under each of the four object-id encodings.
- */
-async function typeOfExternalBase(
-  content: Uint8Array,
-  sha: string,
-): Promise<GitObjectType> {
-  for (const type of ALL_TYPES) {
-    if ((await hashObject(type, content)) === sha) return type;
-  }
-  throw new Error(`pack: external base content does not match sha ${sha}`);
+/** What a delta in a pack applies to: another entry, or an object outside it. */
+export type DeltaBase =
+  | { readonly entry: number }
+  | { readonly id: string };
+
+/** One object of a pack, restored to its full content. */
+export interface RestoredObject {
+  /** Position in the pack, counted from 0. */
+  readonly entry: number;
+  readonly type: GitObjectType;
+  readonly content: Uint8Array;
+  readonly id: Uint8Array;
+  readonly base: DeltaBase | null;
+}
+
+export interface ExternalBase {
+  readonly type: GitObjectType;
+  readonly content: Uint8Array;
+}
+
+export type ExternalBaseReader = (id: string) => Promise<ExternalBase | null>;
+
+export interface ReadOptions {
+  /** Provides the delta bases that a thin pack leaves out. */
+  readonly externalBase?: ExternalBaseReader;
+  /** Called once with all ids outside the pack; returns the best order to read. */
+  readonly orderBases?: (ids: string[]) => Promise<string[]>;
 }
 
 /**
- * Parse and fully resolve a git packfile (v2). Returns each contained object
- * exactly once, in resolution order. Delta objects (OFS_DELTA / REF_DELTA) are
- * reconstructed against their bases, chaining as needed; thin-pack bases are
- * fetched via `opts.resolveExternalBase`.
+ * Reads a pack without keeping all of its objects in memory.
+ *
+ * Every object is restored, hashed and reported once. Only a bounded number of
+ * bytes stays cached to apply the next deltas to; what was dropped is restored
+ * again when needed, and all restoring counts towards one limit.
+ */
+export class PackReader {
+  readonly count: number;
+  readonly #pack: Uint8Array;
+  readonly #types: Uint8Array;
+  readonly #sizes: Uint32Array;
+  readonly #starts: Uint32Array;
+  readonly #ends: Uint32Array;
+  readonly #baseEntries: Int32Array;
+  readonly #depths: Uint8Array;
+  readonly #ids: Uint8Array;
+  readonly #hasher = new ObjectHasher();
+  readonly #externalBases = new Map<number, string>();
+  /** Contents by entry; delta instructions by `-1 - entry`. */
+  readonly #cache = new ByteCache<number, Uint8Array>(PACK_READER_CACHE_BYTES);
+  readonly #externalContents = new ByteCache<string, ExternalBase>(
+    PACK_READER_CACHE_BYTES / 2,
+  );
+  #restoredBytes = 0;
+  #readExternalBase: ExternalBaseReader = async () => null;
+
+  constructor(pack: Uint8Array) {
+    if (pack.byteLength > MAX_PACK_BYTES) {
+      throw new GitResourceLimitError(
+        `pack: input exceeds the ${MAX_PACK_BYTES}-byte limit`,
+      );
+    }
+    this.count = validateHeader(pack);
+    if (this.count > MAX_PACK_OBJECTS) {
+      throw new GitResourceLimitError(
+        `pack: object count exceeds the ${MAX_PACK_OBJECTS}-entry limit`,
+      );
+    }
+    this.#pack = pack;
+    this.#types = new Uint8Array(this.count);
+    this.#sizes = new Uint32Array(this.count);
+    this.#starts = new Uint32Array(this.count);
+    this.#ends = new Uint32Array(this.count);
+    this.#baseEntries = new Int32Array(this.count).fill(-1);
+    this.#depths = new Uint8Array(this.count);
+    this.#ids = new Uint8Array(this.count * 20);
+  }
+
+  /** The stored form of an entry: a zlib stream of `size` bytes once inflated. */
+  compressed(entry: number): { readonly bytes: Uint8Array; readonly size: number } {
+    return {
+      bytes: this.#pack.subarray(this.#starts[entry], this.#ends[entry]),
+      size: this.#sizes[entry],
+    };
+  }
+
+  /** Full content of an entry already reported by {@link read}. */
+  async content(entry: number): Promise<Uint8Array> {
+    const deltas: number[] = [];
+    let current = entry;
+    let content: Uint8Array;
+    for (;;) {
+      const cached = this.#cache.get(current);
+      if (cached) {
+        content = cached;
+        break;
+      }
+      const type = this.#types[current];
+      if (type !== OBJ_OFS_DELTA && type !== OBJ_REF_DELTA) {
+        content = this.#payload(current);
+        break;
+      }
+      deltas.push(current);
+      const base = this.#baseEntries[current];
+      if (base >= 0) {
+        current = base;
+        continue;
+      }
+      const id = this.#externalBases.get(current) as string;
+      content = (await this.#requireExternal(id)).content;
+      break;
+    }
+    while (deltas.length > 0) {
+      content = this.#applyEntry(deltas.pop() as number, content);
+    }
+    this.#cache.set(entry, content, content.byteLength);
+    return content;
+  }
+
+  async read(
+    visit: (object: RestoredObject) => void | Promise<void>,
+    options: ReadOptions = {},
+  ): Promise<void> {
+    if (options.externalBase) this.#readExternalBase = options.externalBase;
+    const typeOf = new Array<GitObjectType>(this.count);
+    // Deltas by the entry they apply to, as linked lists of entries.
+    const firstDelta = new Int32Array(this.count).fill(-1);
+    const nextDelta = new Int32Array(this.count).fill(-1);
+    // Deltas by the id they apply to, until that object turns up.
+    const waiting = new Map<string, number[]>();
+    const entryByOffset = new Map<number, number>();
+
+    const settle = async (
+      entry: number,
+      type: GitObjectType,
+      content: Uint8Array,
+      base: DeltaBase | null,
+    ): Promise<void> => {
+      assertObjectSize(type, content.byteLength);
+      typeOf[entry] = type;
+      const id = await this.#hasher.id(type, content);
+      this.#ids.set(id, entry * 20);
+      this.#cache.set(entry, content, content.byteLength);
+      await visit({ entry, type, content, id, base });
+    };
+
+    // --- First pass: find every entry, and report those that are not deltas. ---
+    let cursor = 12;
+    for (let entry = 0; entry < this.count; entry++) {
+      const start = cursor;
+      const header = readObjectHeader(this.#pack, cursor);
+      const { typeNum, size } = header;
+      cursor = header.next;
+      assertObjectSize(BASE_TYPE_BY_NUMBER[typeNum], size);
+      if (typeNum === OBJ_OFS_DELTA) {
+        const distance = readOffsetVarint(this.#pack, cursor);
+        cursor = distance.next;
+        const base = entryByOffset.get(start - distance.value);
+        if (base === undefined) {
+          throw new Error("pack: ofs-delta base offset not found");
+        }
+        this.#baseEntries[entry] = base;
+        nextDelta[entry] = firstDelta[base];
+        firstDelta[base] = entry;
+      } else if (typeNum === OBJ_REF_DELTA) {
+        if (cursor + 20 > this.#pack.length) {
+          throw new Error("pack: truncated ref-delta base id");
+        }
+        const id = bytesToHex(this.#pack.subarray(cursor, cursor + 20));
+        cursor += 20;
+        const others = waiting.get(id);
+        if (others) others.push(entry);
+        else waiting.set(id, [entry]);
+      } else if (BASE_TYPE_BY_NUMBER[typeNum] === undefined) {
+        throw new Error(`pack: unknown object type ${typeNum}`);
+      }
+      this.#types[entry] = typeNum;
+      this.#sizes[entry] = size;
+      this.#starts[entry] = cursor;
+      entryByOffset.set(start, entry);
+
+      const { output, bytesConsumed } = inflateZlibAt(this.#pack, cursor, size);
+      if (output.length !== size) {
+        throw new Error(
+          `pack: inflated size ${output.length} != header size ${size}`,
+        );
+      }
+      this.#spend(size);
+      cursor += bytesConsumed;
+      this.#ends[entry] = cursor;
+      if (bytesConsumed > MAX_GIT_COMPRESSED_OBJECT_BYTES) {
+        throw new GitResourceLimitError(
+          `pack: stored object exceeds the ${MAX_GIT_COMPRESSED_OBJECT_BYTES}-byte limit`,
+        );
+      }
+      const type = BASE_TYPE_BY_NUMBER[typeNum];
+      if (type) await settle(entry, type, output, null);
+      else this.#cache.set(-1 - entry, output, output.byteLength);
+    }
+
+    // A 20-byte SHA-1 trailer follows the last object.
+    if (cursor + 20 > this.#pack.length) {
+      throw new Error("pack: truncated trailer");
+    }
+    if (cursor + 20 !== this.#pack.length) {
+      throw new Error("pack: trailing bytes after checksum");
+    }
+    const expected = bytesToHex(this.#pack.subarray(cursor));
+    if (expected !== (await sha1(this.#pack.subarray(0, cursor)))) {
+      throw new Error("pack: checksum mismatch");
+    }
+
+    // --- Second pass: restore deltas, each chain from its base outwards. ---
+    const ready: number[] = [];
+    const release = (entry: number): void => {
+      for (let delta = firstDelta[entry]; delta >= 0; delta = nextDelta[delta]) {
+        ready.push(delta);
+      }
+      if (waiting.size === 0) return;
+      const id = bytesToHex(this.#ids.subarray(entry * 20, entry * 20 + 20));
+      for (const delta of waiting.get(id) ?? []) {
+        this.#baseEntries[delta] = entry;
+        ready.push(delta);
+      }
+      waiting.delete(id);
+    };
+    const restoreReady = async (): Promise<void> => {
+      while (ready.length > 0) {
+        const entry = ready.pop() as number;
+        const baseEntry = this.#baseEntries[entry];
+        const depth = baseEntry >= 0 ? this.#depths[baseEntry] + 1 : 1;
+        if (depth > MAX_DELTA_DEPTH) {
+          throw new GitResourceLimitError(
+            `pack: delta chain exceeds the ${MAX_DELTA_DEPTH}-object depth limit`,
+          );
+        }
+        this.#depths[entry] = depth;
+        if (baseEntry >= 0) {
+          const content = this.#applyEntry(entry, await this.content(baseEntry));
+          const type = typeOf[baseEntry];
+          await settle(entry, type, content, { entry: baseEntry });
+        } else {
+          const id = this.#externalBases.get(entry) as string;
+          const base = await this.#requireExternal(id);
+          const content = this.#applyEntry(entry, base.content);
+          await settle(entry, base.type, content, { id });
+        }
+        release(entry);
+      }
+    };
+    for (let entry = 0; entry < this.count; entry++) {
+      if (BASE_TYPE_BY_NUMBER[this.#types[entry]] === undefined) continue;
+      release(entry);
+      await restoreReady();
+    }
+    let outside = [...waiting.keys()];
+    if (outside.length > 1 && options.orderBases) {
+      outside = await options.orderBases(outside);
+    }
+    for (let progress = true; progress && waiting.size > 0; ) {
+      progress = false;
+      for (const id of outside) {
+        const deltas = waiting.get(id);
+        if (!deltas || !(await this.#external(id))) continue;
+        waiting.delete(id);
+        progress = true;
+        for (const delta of deltas) {
+          this.#externalBases.set(delta, id);
+          ready.push(delta);
+        }
+        await restoreReady();
+      }
+    }
+    for (const id of waiting.keys()) {
+      throw new Error(`pack: ref-delta base ${id} could not be resolved`);
+    }
+  }
+
+  #spend(bytes: number): void {
+    this.#restoredBytes += bytes;
+    if (this.#restoredBytes > MAX_PACK_RESTORED_BYTES) {
+      throw new GitResourceLimitError(
+        `pack: restored objects exceed the ${MAX_PACK_RESTORED_BYTES}-byte limit`,
+      );
+    }
+  }
+
+  #payload(entry: number): Uint8Array {
+    const size = this.#sizes[entry];
+    this.#spend(size);
+    return inflateZlibAt(this.#pack, this.#starts[entry], size).output;
+  }
+
+  #applyEntry(entry: number, base: Uint8Array): Uint8Array {
+    const delta = this.#cache.get(-1 - entry) ?? this.#payload(entry);
+    const room =
+      MAX_PACK_WORKING_BYTES - this.#pack.byteLength - base.byteLength;
+    const content = applyDelta(
+      base,
+      delta,
+      Math.max(0, Math.min(MAX_GIT_OBJECT_BYTES, room)),
+    );
+    this.#spend(content.byteLength);
+    return content;
+  }
+
+  async #external(id: string): Promise<ExternalBase | null> {
+    const cached = this.#externalContents.get(id);
+    if (cached) return cached;
+    const base = await this.#readExternalBase(id);
+    if (base) this.#externalContents.set(id, base, base.content.byteLength);
+    return base;
+  }
+
+  async #requireExternal(id: string): Promise<ExternalBase> {
+    const base = await this.#external(id);
+    if (!base) throw new Error(`pack: ref-delta base ${id} could not be resolved`);
+    return base;
+  }
+}
+
+function assertObjectSize(type: GitObjectType | undefined, size: number): void {
+  if (size > MAX_GIT_OBJECT_BYTES) {
+    throw new GitResourceLimitError(
+      `pack: object exceeds the ${MAX_GIT_OBJECT_BYTES}-byte limit`,
+    );
+  }
+  if (type === "tag" && size > MAX_TAG_OBJECT_BYTES) {
+    throw new GitResourceLimitError(
+      `pack: tag object exceeds the ${MAX_TAG_OBJECT_BYTES}-byte limit`,
+    );
+  }
+}
+
+/**
+ * Read a whole pack into memory: each object once, in the order of the pack.
+ * `resolveExternalBase` provides the content of delta bases that a thin pack
+ * leaves out; their type follows from the id.
  */
 export async function readPack(
   pack: Uint8Array,
   opts?: ReadPackOptions,
 ): Promise<UnpackedObject[]> {
-  if (pack.byteLength > MAX_PACK_BYTES) {
-    throw new GitResourceLimitError(
-      `pack: input exceeds the ${MAX_PACK_BYTES}-byte limit`,
-    );
-  }
-  const count = validateHeader(pack);
-  if (count > MAX_PACK_OBJECTS) {
-    throw new GitResourceLimitError(
-      `pack: object count exceeds the ${MAX_PACK_OBJECTS}-entry limit`,
-    );
-  }
-
-  // --- First pass: parse every entry (inflate payloads, capture delta bases). ---
-  const entries: PackEntry[] = [];
-  const byOffset = new Map<number, number>(); // pack offset -> entry index
-  let cursor = 12;
-  let inflatedBytes = 0;
-
-  for (let i = 0; i < count; i++) {
-    const start = cursor;
-    const { typeNum, size, next } = readObjectHeader(pack, cursor);
-    cursor = next;
-    if (size > MAX_GIT_OBJECT_BYTES) {
-      throw new GitResourceLimitError(
-        `pack: object exceeds the ${MAX_GIT_OBJECT_BYTES}-byte limit`,
-      );
-    }
-    if (inflatedBytes > MAX_PACK_INFLATED_BYTES - size) {
-      throw new GitResourceLimitError(
-        `pack: inflated payloads exceed the ${MAX_PACK_INFLATED_BYTES}-byte limit`,
-      );
-    }
-
-    let baseOffset = -1;
-    let baseSha = "";
-
-    if (typeNum === OBJ_OFS_DELTA) {
-      const off = readOffsetVarint(pack, cursor);
-      cursor = off.next;
-      baseOffset = start - off.value;
-      if (baseOffset < 12 || baseOffset >= start) {
-        throw new Error("pack: ofs-delta base offset out of range");
-      }
-    } else if (typeNum === OBJ_REF_DELTA) {
-      if (cursor + 20 > pack.length) {
-        throw new Error("pack: truncated ref-delta base id");
-      }
-      baseSha = bytesToHexLocal(pack.subarray(cursor, cursor + 20));
-      cursor += 20;
-    } else if (BASE_TYPE_BY_NUMBER[typeNum] === undefined) {
-      throw new Error(`pack: unknown object type ${typeNum}`);
-    }
-    if (typeNum === OBJ_TAG && size > MAX_TAG_OBJECT_BYTES) {
-      throw new GitResourceLimitError(
-        `pack: tag object exceeds the ${MAX_TAG_OBJECT_BYTES}-byte limit`,
-      );
-    }
-
-    const { output, bytesConsumed } = inflateZlibAt(pack, cursor, size);
-    if (output.length !== size) {
-      throw new Error(
-        `pack: inflated size ${output.length} != header size ${size}`,
-      );
-    }
-    inflatedBytes += output.length;
-    cursor += bytesConsumed;
-
-    byOffset.set(start, entries.length);
-    entries.push({ start, typeNum, payload: output, baseOffset, baseSha });
-  }
-
-  // A 20-byte SHA-1 trailer follows the last object.
-  if (cursor + 20 > pack.length) {
-    throw new Error("pack: truncated trailer");
-  }
-  if (cursor + 20 !== pack.length) {
-    throw new Error("pack: trailing bytes after checksum");
-  }
-  const expectedChecksum = bytesToHex(pack.subarray(cursor, cursor + 20));
-  const actualChecksum = await sha1(pack.subarray(0, cursor));
-  if (expectedChecksum !== actualChecksum) {
-    throw new Error("pack: checksum mismatch");
-  }
-
-  // --- Second pass: resolve deltas (memoized, in file order). ---
-  const resolved = new Array<ResolvedObject | undefined>(entries.length);
-  const resolving = new Uint8Array(entries.length); // cycle guard
-  const resolvedDepth = new Uint8Array(entries.length);
-  const shaToIndex = new Map<string, number>(); // sha -> resolved entry index
-  const externalCache = new Map<string, ResolvedObject>();
-  // Entry payloads stay retained for delta resolution. Count them up front;
-  // only newly allocated delta results / external bases consume more budget.
-  let retainedBytes = inflatedBytes;
-
-  function accountRetained(
-    type: GitObjectType,
-    content: Uint8Array,
-  ): void {
-    if (content.byteLength > MAX_GIT_OBJECT_BYTES) {
-      throw new GitResourceLimitError(
-        `pack: materialized object exceeds the ${MAX_GIT_OBJECT_BYTES}-byte limit`,
-      );
-    }
-    if (type === "tag" && content.byteLength > MAX_TAG_OBJECT_BYTES) {
-      throw new GitResourceLimitError(
-        `pack: tag object exceeds the ${MAX_TAG_OBJECT_BYTES}-byte limit`,
-      );
-    }
-    if (retainedBytes > MAX_PACK_INFLATED_BYTES - content.byteLength) {
-      throw new GitResourceLimitError(
-        `pack: retained objects exceed the ${MAX_PACK_INFLATED_BYTES}-byte limit`,
-      );
-    }
-    retainedBytes += content.byteLength;
-  }
-
-  // Pre-index base (non-delta) shas so in-pack REF_DELTA bases resolve directly.
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i];
-    const baseType = BASE_TYPE_BY_NUMBER[e.typeNum];
-    if (baseType !== undefined) {
-      const sha = await hashObject(baseType, e.payload);
-      if (!shaToIndex.has(sha)) shaToIndex.set(sha, i);
-    }
-  }
-
-  async function resolveExternal(sha: string): Promise<ResolvedObject> {
-    const cached = externalCache.get(sha);
-    if (cached) return cached;
-    const fetchBase = opts?.resolveExternalBase;
-    if (!fetchBase) {
-      throw new Error(`pack: ref-delta base ${sha} not in pack (no resolver)`);
-    }
-    const content = await fetchBase(sha);
-    if (!content) {
-      throw new Error(`pack: ref-delta base ${sha} could not be resolved`);
-    }
-    const type = await typeOfExternalBase(content, sha);
-    accountRetained(type, content);
-    const obj: ResolvedObject = { type, content };
-    externalCache.set(sha, obj);
-    return obj;
-  }
-
-  async function resolveEntry(index: number): Promise<ResolvedObject> {
-    const existing = resolved[index];
-    if (existing) return existing;
-    if (resolving[index]) {
-      throw new Error("pack: delta base cycle detected");
-    }
-    resolving[index] = 1;
-
-    const e = entries[index];
-    let result: ResolvedObject;
-    let depth = 0;
-
-    const baseType = BASE_TYPE_BY_NUMBER[e.typeNum];
-    if (baseType !== undefined) {
-      result = { type: baseType, content: e.payload };
-    } else if (e.typeNum === OBJ_OFS_DELTA) {
-      const baseIndex = byOffset.get(e.baseOffset);
-      if (baseIndex === undefined) {
-        throw new Error("pack: ofs-delta base offset not found");
-      }
-      const base = await resolveEntry(baseIndex);
-      depth = resolvedDepth[baseIndex] + 1;
-      if (depth > MAX_DELTA_DEPTH) {
-        throw new GitResourceLimitError(
-          `pack: delta chain exceeds the ${MAX_DELTA_DEPTH}-object depth limit`,
-        );
-      }
-      result = {
-        type: base.type,
-        content: applyDelta(
-          base.content,
-          e.payload,
-          base.type === "tag"
-            ? MAX_TAG_OBJECT_BYTES
-            : MAX_GIT_OBJECT_BYTES,
-        ),
-      };
-    } else {
-      // REF_DELTA
-      const baseIndex = shaToIndex.get(e.baseSha);
-      const base =
-        baseIndex !== undefined && baseIndex !== index
-          ? await resolveEntry(baseIndex)
-          : await resolveExternal(e.baseSha);
-      depth =
-        baseIndex !== undefined && baseIndex !== index
-          ? resolvedDepth[baseIndex] + 1
-          : 1;
-      if (depth > MAX_DELTA_DEPTH) {
-        throw new GitResourceLimitError(
-          `pack: delta chain exceeds the ${MAX_DELTA_DEPTH}-object depth limit`,
-        );
-      }
-      result = {
-        type: base.type,
-        content: applyDelta(
-          base.content,
-          e.payload,
-          base.type === "tag"
-            ? MAX_TAG_OBJECT_BYTES
-            : MAX_GIT_OBJECT_BYTES,
-        ),
-      };
-    }
-
-    if (baseType === undefined) {
-      accountRetained(result.type, result.content);
-    }
-    resolving[index] = 0;
-    resolved[index] = result;
-    resolvedDepth[index] = depth;
-    // Make this object available as a base for later in-pack ref-deltas.
-    const sha = await hashObject(result.type, result.content);
-    if (!shaToIndex.has(sha)) shaToIndex.set(sha, index);
-    return result;
-  }
-
   const objects: UnpackedObject[] = [];
-  for (let i = 0; i < entries.length; i++) {
-    const obj = await resolveEntry(i);
-    const sha = await hashObject(obj.type, obj.content);
-    objects.push({ type: obj.type, content: obj.content, sha });
-  }
+  await new PackReader(pack).read(
+    ({ entry, type, content, id }) => {
+      objects[entry] = { type, content, sha: bytesToHex(id) };
+    },
+    {
+      externalBase: async (id) => {
+        const content = await opts?.resolveExternalBase?.(id);
+        if (!content) return null;
+        for (const type of ALL_TYPES) {
+          if ((await hashObject(type, content)) === id) {
+            return { type, content };
+          }
+        }
+        throw new Error(`pack: external base content does not match sha ${id}`);
+      },
+    },
+  );
   return objects;
 }
 

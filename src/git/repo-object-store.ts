@@ -5,6 +5,7 @@ import type {
   ObjectStoreObjectHead,
   ObjectStorePutOptions,
 } from "./types.ts";
+import { PackedObjects, type RepositoryObjectStore } from "./packed-objects.ts";
 
 const REPOSITORY_PREFIX = "git/v3/repos/";
 
@@ -18,19 +19,24 @@ function repositoryPrefix(repo: string): string {
   return `${REPOSITORY_PREFIX}${repo}/`;
 }
 
+/** Objects of one repository: loose ones by key, packed ones through `packs`. */
 export function repositoryObjectStore(
   bucket: ObjectStoreBinding,
   repo: string,
-): ObjectStoreBinding {
+): RepositoryObjectStore {
   const prefix = repositoryPrefix(repo);
   const key = (value: string): string => `${prefix}${value}`;
-  return {
+  const store: ObjectStoreBinding = {
     async get(value): Promise<ObjectStoreObjectBody | null> {
       const object = await bucket.get(key(value));
       return object
         ? {
             key: object.key.slice(prefix.length),
             etag: object.etag,
+            size: object.size,
+            get body() {
+              return object.body;
+            },
             arrayBuffer: () => object.arrayBuffer(),
           }
         : null;
@@ -69,6 +75,7 @@ export function repositoryObjectStore(
       };
     },
   };
+  return { ...store, packs: new PackedObjects(store) };
 }
 
 export async function deleteRepositoryObjects(

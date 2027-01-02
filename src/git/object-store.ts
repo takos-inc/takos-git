@@ -1,13 +1,16 @@
 /**
- * Git object storage on the configured object store.
+ * Git objects of one repository.
  *
- * Key format inside a repository-scoped binding: objects/<sha1[0:2]>/<sha1[2:]>
+ * What a push brings is stored in packs (`packed-objects.ts`). What the service
+ * makes itself, a merge commit or a tag, is stored as loose objects, and so is
+ * everything from versions that had no packs. Reads look in the packs and then
+ * for a loose object.
+ *
+ * Loose key inside a repository-scoped binding: objects/<sha1[0:2]>/<sha1[2:]>
  * Content: zlib-deflated git loose object (type size\0content)
- *
- * Uses CompressionStream/DecompressionStream when available in the runtime.
  */
 
-import type { ObjectStoreBinding } from "./types.ts";
+import type { ObjectStoreBinding, ObjectStoreObjectBody } from "./types.ts";
 import type {
   GitCommit,
   GitObjectType,
@@ -15,7 +18,9 @@ import type {
   TreeEntry,
 } from "./git-objects.ts";
 import { isValidSha } from "./git-objects.ts";
+import { packsOf } from "./packed-objects.ts";
 import { concatBytes, sha1 } from "./sha1.ts";
+import { deflate, GitObjectTooLargeError, inflate } from "./zlib.ts";
 import {
   assertCanonicalTree,
   decodeCommit,
@@ -46,69 +51,8 @@ function assertCompressedSize(bytes: Uint8Array): void {
   }
 }
 
-export class GitObjectTooLargeError extends GitResourceLimitError {
-  constructor(readonly maxBytes: number) {
-    super(`Git object exceeds the ${maxBytes}-byte read limit`);
-    this.name = "GitObjectTooLargeError";
-  }
-}
-
 function getObjectKey(sha: string): string {
   return `${OBJECT_PREFIX}/${sha.substring(0, 2)}/${sha.substring(2)}`;
-}
-
-function toArrayBufferView(data: Uint8Array): Uint8Array<ArrayBuffer> {
-  const bytes = new Uint8Array(data.byteLength);
-  bytes.set(data);
-  return bytes;
-}
-
-async function deflate(data: Uint8Array): Promise<Uint8Array> {
-  const cs = new CompressionStream("deflate");
-  const writer = cs.writable.getWriter();
-  const write = (async () => {
-    await writer.write(toArrayBufferView(data));
-    await writer.close();
-  })();
-
-  const chunks: Uint8Array[] = [];
-  const reader = cs.readable.getReader();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-  }
-  await write;
-  return concatBytes(...chunks);
-}
-
-async function inflate(
-  data: Uint8Array,
-  maxOutputBytes = MAX_GIT_RAW_OBJECT_BYTES,
-): Promise<Uint8Array> {
-  const ds = new DecompressionStream("deflate");
-  const writer = ds.writable.getWriter();
-  const write = (async () => {
-    await writer.write(toArrayBufferView(data));
-    await writer.close();
-  })();
-
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  const reader = ds.readable.getReader();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxOutputBytes) {
-      await reader.cancel();
-      await write.catch(() => undefined);
-      throw new GitObjectTooLargeError(maxOutputBytes);
-    }
-    chunks.push(value);
-  }
-  await write;
-  return concatBytes(...chunks);
 }
 
 // --- Write operations ---
@@ -125,8 +69,7 @@ export async function putBlob(
   const sha = await hashObject("blob", content);
   const key = getObjectKey(sha);
 
-  const existing = await bucket.head(key);
-  if (existing) return sha;
+  if (await isStored(bucket, sha)) return sha;
 
   const raw = encodeBlob(content);
   const compressed = await deflate(raw);
@@ -150,8 +93,7 @@ export async function putTree(
   const sha = await hashObject("tree", treeContent);
   const key = getObjectKey(sha);
 
-  const existing = await bucket.head(key);
-  if (existing) return sha;
+  if (await isStored(bucket, sha)) return sha;
 
   const raw = encodeTree(entries);
   const compressed = await deflate(raw);
@@ -180,8 +122,7 @@ export async function putCommit(
   const sha = await hashObject("commit", commitContent);
   const key = getObjectKey(sha);
 
-  const existing = await bucket.head(key);
-  if (existing) return sha;
+  if (await isStored(bucket, sha)) return sha;
 
   const raw = encodeCommit(commit);
   const compressed = await deflate(raw);
@@ -206,8 +147,7 @@ export async function putRawObject(
   const sha = await sha1(raw);
   const key = getObjectKey(sha);
 
-  const existing = await bucket.head(key);
-  if (existing) return sha;
+  if (await isStored(bucket, sha)) return sha;
 
   const compressed = await deflate(raw);
   assertCompressedSize(compressed);
@@ -235,28 +175,61 @@ export async function putObject(
 
 // --- Read operations ---
 
+async function readPacked(
+  bucket: ObjectStoreBinding,
+  sha: string,
+  maxBytes: number,
+): Promise<{ type: GitObjectType; content: Uint8Array } | null> {
+  const packs = packsOf(bucket);
+  const found = await packs?.find(sha);
+  return packs && found ? packs.read(found, maxBytes) : null;
+}
+
+/** An object in its loose form: header and content, without compression. */
 export async function getRawObject(
   bucket: ObjectStoreBinding,
   sha: string,
   maxBytes = MAX_GIT_RAW_OBJECT_BYTES,
 ): Promise<Uint8Array | null> {
   if (!isValidSha(sha)) return null;
-  const key = getObjectKey(sha);
-  const obj = await bucket.get(key);
-  if (!obj) return null;
+  const packed = await readPacked(bucket, sha, maxBytes);
+  if (!packed) return getLooseObject(bucket, sha, maxBytes);
+  const { type, content } = packed;
+  const header = new TextEncoder().encode(`${type} ${content.length}\0`);
+  return concatBytes(header, content);
+}
+
+/** The same, only for an object stored by itself. */
+export async function getLooseObject(
+  bucket: ObjectStoreBinding,
+  sha: string,
+  maxBytes = MAX_GIT_RAW_OBJECT_BYTES,
+): Promise<Uint8Array | null> {
+  const object = await bucket.get(getObjectKey(sha));
+  if (!object) return null;
+  return inflate(
+    await readLooseBody(object),
+    Math.min(maxBytes, MAX_GIT_RAW_OBJECT_BYTES),
+  );
+}
+
+/** The zlib stream of a loose object that was found in the bucket. */
+export async function readLooseBody(
+  object: ObjectStoreObjectBody,
+): Promise<Uint8Array> {
   if (
-    obj.size !== undefined &&
-    (!Number.isSafeInteger(obj.size) ||
-      obj.size < 0 ||
-      obj.size > MAX_GIT_COMPRESSED_OBJECT_BYTES)
+    object.size !== undefined &&
+    (!Number.isSafeInteger(object.size) ||
+      object.size < 0 ||
+      object.size > MAX_GIT_COMPRESSED_OBJECT_BYTES)
   ) {
     throw new GitResourceLimitError(
       `Compressed Git object exceeds the ${MAX_GIT_COMPRESSED_OBJECT_BYTES}-byte limit`,
     );
   }
-  const compressed = new Uint8Array(await obj.arrayBuffer());
+  const compressed = new Uint8Array(await object.arrayBuffer());
   assertCompressedSize(compressed);
-  return inflate(compressed, Math.min(maxBytes, MAX_GIT_RAW_OBJECT_BYTES));
+  return compressed;
 }
 
 export async function getObject(
@@ -268,9 +241,15 @@ export async function getObject(
     maxContentBytes,
     MAX_GIT_OBJECT_BYTES,
   );
-  const maxRawBytes = effectiveMaxContentBytes + 128;
-  const raw = await getRawObject(bucket, sha, maxRawBytes);
-  if (!raw) return null;
+  const packed = await readPacked(bucket, sha, effectiveMaxContentBytes);
+  if (packed) return packed;
+  if (!isValidSha(sha)) return null;
+  const raw = await getLooseObject(bucket, sha, effectiveMaxContentBytes + 128);
+  if (!raw) {
+    const packs = packsOf(bucket);
+    const found = await packs?.findAgain(sha);
+    return packs && found ? packs.read(found, effectiveMaxContentBytes) : null;
+  }
   const object = decodeObject(raw);
   if (object.content.byteLength > effectiveMaxContentBytes) {
     throw new GitObjectTooLargeError(effectiveMaxContentBytes);
@@ -311,28 +290,37 @@ export async function getCommitData(
   return commit;
 }
 
+/** Parents of a commit, or null when it is missing or not a commit. */
+export async function getCommitParents(
+  bucket: ObjectStoreBinding,
+  sha: string,
+): Promise<readonly string[] | null> {
+  const packed = await packsOf(bucket)?.parents(sha);
+  return packed ?? (await getCommitData(bucket, sha))?.parents ?? null;
+}
+
+export async function looseObjectExists(
+  bucket: ObjectStoreBinding,
+  sha: string,
+): Promise<boolean> {
+  return (await bucket.head(getObjectKey(sha))) !== null;
+}
+
+async function isStored(
+  bucket: ObjectStoreBinding,
+  sha: string,
+): Promise<boolean> {
+  if (await packsOf(bucket)?.find(sha)) return true;
+  return looseObjectExists(bucket, sha);
+}
+
 export async function objectExists(
   bucket: ObjectStoreBinding,
   sha: string,
 ): Promise<boolean> {
   if (!isValidSha(sha)) return false;
-  const key = getObjectKey(sha);
-  const obj = await bucket.head(key);
-  return obj !== null;
-}
-
-/**
- * Get the compressed (deflated) bytes for an object, suitable for packfile construction.
- */
-export async function getCompressedObject(
-  bucket: ObjectStoreBinding,
-  sha: string,
-): Promise<Uint8Array | null> {
-  if (!isValidSha(sha)) return null;
-  const key = getObjectKey(sha);
-  const obj = await bucket.get(key);
-  if (!obj) return null;
-  return new Uint8Array(await obj.arrayBuffer());
+  if (await isStored(bucket, sha)) return true;
+  return Boolean(await packsOf(bucket)?.findAgain(sha));
 }
 
 export async function deleteObject(
@@ -344,4 +332,4 @@ export async function deleteObject(
   await bucket.delete(key);
 }
 
-export { deflate, getObjectKey, inflate };
+export { deflate, getObjectKey, GitObjectTooLargeError, inflate };
